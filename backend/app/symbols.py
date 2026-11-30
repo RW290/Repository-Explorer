@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 
 from app.audience import AUDIENCE_FRAMING
-from app.llm import call_llm, call_with_retry
+from app.llm import call_llm, call_with_retry, split_to_fit
 
 # Source lines handed to the model per symbol: enough to see the body's
 # shape, not the whole thing — a 300-line function is explained from its
@@ -162,8 +162,15 @@ def explain_symbols(path: str, content: str, file_summary: str | None = None) ->
         return []
     lines = content.splitlines()
     results: list[dict] = []
-    for i in range(0, len(symbols), SYMBOLS_PER_CALL):
-        batch = [(s, _snippet(lines, s)) for s in symbols[i : i + SYMBOLS_PER_CALL]]
+    batches = [
+        part
+        for i in range(0, len(symbols), SYMBOLS_PER_CALL)
+        for part in split_to_fit(
+            [(s, _snippet(lines, s)) for s in symbols[i : i + SYMBOLS_PER_CALL]],
+            lambda b: _prompt(path, file_summary, b),
+        )
+    ]
+    for batch in batches:
         prompt = _prompt(path, file_summary, batch)
         raw = call_with_retry(lambda: call_llm(prompt, temperature=TEMPERATURE, think="low", max_tokens=600 + len(batch) * 120))
         by_key: dict[tuple[str, int], str] = {}

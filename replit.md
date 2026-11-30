@@ -16,7 +16,7 @@ environment is used.
 
 | Secret | Purpose |
 |---|---|
-| `OLLAMA_API_KEY` | Model calls (Ollama Cloud) |
+| `ANTHROPIC_API_KEY` | Model calls (Claude API) |
 | `GITHUB_TOKEN` | GitHub access; required on Replit, since no `gh` login exists there |
 
 The fixture demo runs without secrets.

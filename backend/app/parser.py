@@ -18,7 +18,7 @@ from pathlib import Path
 from app.audience import AUDIENCE_FRAMING
 from app.errors import ConfigurationError, PipelineError, RepoCloneError
 from app.imports import build_dependency_graph, resolver_for
-from app.llm import LLM_CONCURRENCY, call_llm, call_with_retry
+from app.llm import LLM_CONCURRENCY, call_llm, call_with_retry, carry_context, split_to_fit
 from app.progress import Reporter
 
 EXCLUDE_DIR_NAMES = {
@@ -325,7 +325,14 @@ def summarize_files(
         if on_batch:
             on_batch(templated)
 
-    plan = [(tier, batch) for tier in ("source", "brief") for batch in _plan_batches(tiers[tier], tier)]
+    # split_to_fit is the backstop under the size budgets above: whatever a
+    # batch holds, its prompt stays under the model's long-prompt threshold.
+    plan = [
+        (tier, part)
+        for tier in ("source", "brief")
+        for batch in _plan_batches(tiers[tier], tier)
+        for part in split_to_fit(batch, lambda b, tier=tier: _summary_prompt(b, tier))
+    ]
 
     def run(tier: str, batch: list[tuple[str, str, list[str]]]) -> dict[str, str]:
         prompt = _summary_prompt(batch, tier)
@@ -348,7 +355,7 @@ def summarize_files(
 
     if plan:
         with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
-            futures = {pool.submit(run, tier, batch): batch for tier, batch in plan}
+            futures = {pool.submit(carry_context(run), tier, batch): batch for tier, batch in plan}
             for future in as_completed(futures):
                 batch_result = future.result()
                 summaries.update(batch_result)

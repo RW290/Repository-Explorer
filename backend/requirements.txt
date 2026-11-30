@@ -1,5 +1,5 @@
 fastapi
 uvicorn[standard]
 python-dotenv
-ollama>=0.6.0
+anthropic>=2.14.0
 httpx

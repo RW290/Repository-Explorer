@@ -1,30 +1,44 @@
 """Orchestrates parser -> miner -> merge for a given repo URL, on demand.
 
 Caches the merged graph to disk per repo. Re-running the full pipeline
-costs real LLM and GitHub API calls (see llm.py's module docstring for the
-current free-tier quota), so repeat requests for the same repo should hit
-the cache, not re-mine. A run takes minutes end-to-end (clone + several
-batched LLM calls with deliberate pacing) — callers that expose this over
+costs real LLM and GitHub API calls, billed per token, so repeat requests
+for the same repo should hit the cache, not re-mine. A run is long
+end-to-end (clone + many batched LLM calls) — callers that expose this over
 HTTP should run it as a background job (see jobs.py) rather than blocking
 a request on it, since most hosting platforms time out long-lived requests.
+
+Every run that reaches the model logs one line when it ends, successful or
+not: the repo, the tokens it sent and received, and what that cost.
 """
 
 import json
+import logging
 import re
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from pathlib import Path
 
 from app.architecture import generate_architecture, recompute_backing
 from app.imports import RESOLVER_VERSION, build_dependency_graph
+from app.llm import DEFAULT_MODEL, UsageMeter, carry_context, track_usage
 from app.merge import merge
 from app.miner import run_miner
 from app.parser import clone_repo, discover_files, folder_summary_lines, generate_overview, parse_structure, summarize_files
 from app.progress import Reporter
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache"
+
+logger = logging.getLogger("repo_explorer.analysis")
+
+
+def _log_usage(repo: str, meter: UsageMeter, seconds: float, outcome: str) -> None:
+    logger.info(
+        "analysis repo=%s input_tokens=%d output_tokens=%d estimated_cost=%s model_calls=%d seconds=%.0f model=%s outcome=%s",
+        repo, meter.input_tokens, meter.output_tokens, meter.cost_text(), meter.calls, seconds, DEFAULT_MODEL, outcome,
+    )
 
 
 def parse_repo_url(repo_url: str) -> tuple[str, str]:
@@ -104,7 +118,18 @@ def run_pipeline(
     if not force_refresh and cache_path.exists():
         return json.loads(cache_path.read_text())
 
-    reporter = reporter or Reporter()
+    started = time.monotonic()
+    outcome = "failed"
+    with track_usage() as meter:
+        try:
+            graph = _analyze(owner, name, cache_path, reporter or Reporter())
+            outcome = "done"
+            return graph
+        finally:
+            _log_usage(f"{owner}/{name}", meter, time.monotonic() - started, outcome)
+
+
+def _analyze(owner: str, name: str, cache_path: Path, reporter: Reporter) -> dict:
     canonical_url = f"https://github.com/{owner}/{name}"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -153,8 +178,8 @@ def run_pipeline(
             return found
 
         with ThreadPoolExecutor(max_workers=2) as side:
-            history = side.submit(history_stage)
-            overview_future = side.submit(overview_stage)
+            history = side.submit(carry_context(history_stage))
+            overview_future = side.submit(carry_context(overview_stage))
             summarize_files(repo_root, file_nodes, reporter, on_batch=apply_summaries)
             overview = overview_future.result()
             extractions = history.result()

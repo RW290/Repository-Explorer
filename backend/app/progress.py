@@ -1,6 +1,6 @@
 """Live progress and partial results for a running analysis.
 
-An analysis is minutes of mostly-waiting on a rate-limited LLM. Two things
+An analysis is mostly waiting on LLM calls. Two things
 make that tolerable, and this module carries both from the pipeline thread
 to whoever is polling:
 

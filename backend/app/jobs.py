@@ -1,6 +1,6 @@
 """In-memory background job tracking for pipeline runs.
 
-The pipeline takes minutes (clone + several paced/retried LLM calls), and
+The pipeline takes minutes (clone + many LLM calls), and
 most hosting platforms time out a request well before that — so a deployed
 instance must kick the run off in a background thread and let the client
 poll for status, rather than blocking one HTTP request on the whole thing.
@@ -16,7 +16,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from app import limits
 from app.errors import PipelineError
+from app.llm import track_usage
 from app.pipeline import refresh_dependencies, run_pipeline
 from app.progress import Reporter
 
@@ -44,22 +46,31 @@ _jobs: dict[str, Job] = {}
 _lock = threading.Lock()
 
 
-def start_job(repo_url: str, force_refresh: bool = False, refresh_edges_only: bool = False) -> Job:
+def start_job(
+    repo_url: str, force_refresh: bool = False, refresh_edges_only: bool = False, counted: bool = False
+) -> Job:
+    """`counted` says the caller took a daily analysis slot for this job. The
+    slot is handed back if the run fails before making a single model call
+    (a repository that doesn't exist, a clone that fails), since that run
+    cost nothing."""
     job = Job(id=str(uuid.uuid4()), repo_url=repo_url)
     with _lock:
         _jobs[job.id] = job
 
     def run() -> None:
         job.status = "running"
-        try:
-            if refresh_edges_only:
-                job.result = refresh_dependencies(repo_url, on_stage=job.reporter.note)
-            else:
-                job.result = run_pipeline(repo_url, force_refresh=force_refresh, reporter=job.reporter)
-            job.status = "done"
-        except Exception as e:
-            job.error = _friendly_error(e)
-            job.status = "error"
+        with track_usage() as meter:
+            try:
+                if refresh_edges_only:
+                    job.result = refresh_dependencies(repo_url, on_stage=job.reporter.note)
+                else:
+                    job.result = run_pipeline(repo_url, force_refresh=force_refresh, reporter=job.reporter)
+                job.status = "done"
+            except Exception as e:
+                if counted and meter.calls == 0:
+                    limits.release(limits.ANALYSIS)
+                job.error = _friendly_error(e)
+                job.status = "error"
 
     threading.Thread(target=run, daemon=True).start()
     return job

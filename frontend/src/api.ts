@@ -14,10 +14,30 @@ import type {
 // the local backend. A separately deployed backend can still be configured.
 const API_BASE = import.meta.env.VITE_API_BASE ?? "";
 
+// Carries the HTTP status alongside the server's message, so a caller can
+// tell a daily limit (429) from a failure and present it differently.
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+// The server answers 429 when a daily cap is used up. Its message is already
+// a complete sentence for the reader: nothing went wrong, so it is shown as a
+// notice, not as an error.
+export function isDailyLimit(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 429;
+}
+
 async function asJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const body = await res.json().catch(() => null);
-    throw new Error(body?.detail ?? `Request failed: ${res.status}`);
+    const detail = typeof body?.detail === "string" ? body.detail : null;
+    throw new ApiError(detail ?? `Request failed: ${res.status}`, res.status);
   }
   return res.json();
 }
