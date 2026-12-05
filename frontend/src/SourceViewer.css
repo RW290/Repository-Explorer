@@ -420,6 +420,7 @@ html[data-theme="light"] .hljs-deletion { color: #b93b47; }
 
 .source-viewer__explaining { display: flex; align-items: center; gap: 8px; color: #65d8c4 !important; font-size: .72rem; }
 .source-viewer__explaining--error { color: #f0787d !important; }
+.source-viewer__explaining--limit { color: #e9c98a !important; }
 
 .symbol-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .symbol-list button {
@@ -456,6 +457,7 @@ html[data-theme="light"] .source-viewer__toggle--on { border-color: rgba(22,139,
 html[data-theme="light"] .source-viewer__toggle:hover { color: #273142; }
 html[data-theme="light"] .source-viewer__explaining { color: #168b7a !important; }
 html[data-theme="light"] .source-viewer__explaining--error { color: #b93b47 !important; }
+html[data-theme="light"] .source-viewer__explaining--limit { color: #7a5410 !important; }
 html[data-theme="light"] .symbol-list button { color: #44349e; }
 html[data-theme="light"] .symbol-list button:hover .symbol-list__name { color: #2f2480; }
 html[data-theme="light"] .symbol-list__kind { background: rgba(22,139,122,.12); color: #168b7a; }

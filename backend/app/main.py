@@ -10,6 +10,7 @@ full pipeline takes minutes — a hosting platform's request/proxy timeout
 would kill a synchronous call long before it finished.
 """
 
+import logging
 import os
 import time
 import uuid
@@ -22,8 +23,16 @@ from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from app import github_client, rationale_store
-from app.errors import PipelineError
+# Local dev reads secrets from the repo-root .env; a no-op if the file
+# doesn't exist (a deployed instance gets its secrets injected directly
+# into the process environment instead, e.g. Replit Secrets). Loaded before
+# the app modules are imported, because some read their settings on import.
+# backend/.env is read too, and the repo-root file wins where both set a name.
+load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+from app import github_client, limits, rationale_store  # noqa: E402
+from app.errors import PipelineError  # noqa: E402
 from app.explain import (
     DEFAULT_FILE_QUESTION,
     DEFAULT_PROJECT_QUESTION,
@@ -34,19 +43,22 @@ from app.explain import (
     explain_selection,
 )
 from app.jobs import get_job, start_job
+from app.llm import track_usage
 from app.models import Architecture, ArchitectureRationale, FileRationale, Graph, LineRationale, ProjectRationale, SymbolExplainer
-from app.symbols import explain_symbols
 from app.pipeline import edges_are_stale, ensure_architecture, load_cached, parse_repo_url, run_pipeline
+from app.symbols import explain_symbols, extract_symbols
 
 # Generous cap on what gets sent to the browser for one file — this is about
 # rendering cost in the viewer, not the GitHub API limit (github_client
 # already can't fetch past ~1MB via the raw contents API).
 MAX_FILE_CHARS_FOR_VIEWER = 200_000
 
-# Local dev reads secrets from the repo-root .env; a no-op if the file
-# doesn't exist (a deployed instance gets its secrets injected directly
-# into the process environment instead, e.g. Replit Secrets).
-load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+# The per-analysis usage line (see pipeline.py) is logged at INFO, which the
+# root logger drops unless something configures it.
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+# The HTTP client logs every request at INFO, which would bury that line.
+logging.getLogger("httpx2").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -127,6 +139,14 @@ class ArchitectureResponse(BaseModel):
     architecture: Architecture | None
 
 
+def _reserve(kind: str) -> None:
+    """Take a slot from a daily cap, or answer 429 with its message."""
+    try:
+        limits.reserve(kind)
+    except PipelineError as e:
+        raise HTTPException(status_code=e.http_status, detail=str(e))
+
+
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
@@ -146,11 +166,25 @@ def get_graph(repo_url: str | None = Query(default=None)) -> Graph:
         data = (FIXTURES_DIR / "sample_graph.json").read_text()
         return Graph.model_validate_json(data)
     try:
-        graph = run_pipeline(repo_url)
+        cached = load_cached(repo_url)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except PipelineError as e:
-        raise HTTPException(status_code=e.http_status, detail=str(e))
+    if cached is not None:
+        return Graph.model_validate(cached)
+    # No cached graph: this runs the full pipeline, so it takes an analysis
+    # slot exactly as POST /api/analyze does.
+    _reserve(limits.ANALYSIS)
+    with track_usage() as meter:
+        try:
+            graph = run_pipeline(repo_url)
+        except PipelineError as e:
+            if meter.calls == 0:
+                limits.release(limits.ANALYSIS)
+            raise HTTPException(status_code=e.http_status, detail=str(e))
+        except Exception:
+            if meter.calls == 0:
+                limits.release(limits.ANALYSIS)
+            raise
     return Graph.model_validate(graph)
 
 
@@ -172,7 +206,11 @@ def start_analysis(payload: AnalyzeRequest) -> AnalysisStatus:
         if cached is not None:
             return AnalysisStatus(status="done", graph=Graph.model_validate(cached))
 
-    job = start_job(payload.repo_url, force_refresh=payload.force_refresh)
+    # From here the full pipeline runs, with model calls: a repo with no
+    # cached graph, or a forced refresh. The two returns above cost nothing
+    # and are not counted.
+    _reserve(limits.ANALYSIS)
+    job = start_job(payload.repo_url, force_refresh=payload.force_refresh, counted=True)
     return AnalysisStatus(job_id=job.id, status=job.status, stage=job.stage)
 
 
@@ -210,8 +248,12 @@ def get_file_content(owner: str, name: str, path: str = Query(...)) -> FileConte
 
 @app.post("/api/repos/{owner}/{name}/architecture", response_model=ArchitectureResponse)
 def build_architecture(owner: str, name: str, payload: ArchitectureRequest) -> ArchitectureResponse:
-    if load_cached(f"https://github.com/{owner}/{name}") is None:
+    cached = load_cached(f"https://github.com/{owner}/{name}")
+    if cached is None:
         raise HTTPException(status_code=404, detail="This repository hasn't been analyzed yet.")
+    # A stored map is returned as it is. Building one is a model call.
+    if payload.force_refresh or not cached.get("architecture"):
+        _reserve(limits.QUESTION)
     try:
         architecture = ensure_architecture(owner, name, force=payload.force_refresh)
     except PipelineError as e:
@@ -248,6 +290,7 @@ def create_rationale(owner: str, name: str, payload: ExplainRequest) -> dict:
         file_summary = node.get("summary") if node else None
         file_dependencies = node.get("dependencies") if node else None
 
+    _reserve(limits.QUESTION)
     try:
         answer = explain_selection(
             payload.path,
@@ -290,6 +333,7 @@ def create_architecture_rationale(owner: str, name: str, payload: ArchitectureEx
     if not cached.get("architecture"):
         raise HTTPException(status_code=409, detail="This repository has no architecture map yet, so there's nothing to ask about.")
 
+    _reserve(limits.QUESTION)
     try:
         question, answer, focus_label = explain_architecture(
             owner, name, cached, payload.question, payload.focus_kind, payload.focus_id
@@ -328,6 +372,11 @@ def ensure_symbol_explainers(owner: str, name: str, payload: SymbolExplainReques
         node = next((n for n in graph["nodes"] if n["id"] == payload.path), None)
         file_summary = node.get("summary") if node else None
 
+    # A file with nothing to explain (no functions or classes, or a language
+    # without explainers) makes no model call and takes no slot.
+    if not extract_symbols(payload.path, content):
+        return []
+    _reserve(limits.QUESTION)
     try:
         explained = explain_symbols(payload.path, content, file_summary)
     except PipelineError as e:
@@ -356,6 +405,7 @@ def create_file_rationale(owner: str, name: str, payload: FileExplainRequest) ->
 
     dependents = [n["id"] for n in cached["nodes"] if payload.path in n.get("dependencies", [])]
 
+    _reserve(limits.QUESTION)
     try:
         answer = explain_file(
             payload.path, node.get("summary", ""), node.get("dependencies", []), dependents, payload.question
@@ -385,6 +435,7 @@ def create_project_rationale(owner: str, name: str, payload: ProjectExplainReque
     if cached is None:
         raise HTTPException(status_code=404, detail="This repository hasn't been analyzed yet.")
 
+    _reserve(limits.QUESTION)
     try:
         answer = explain_project(owner, name, cached.get("overview") or "", payload.question)
     except PipelineError as e:

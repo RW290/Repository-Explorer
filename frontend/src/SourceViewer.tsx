@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { askWhy, ensureSymbolExplainers, fetchFileContent, fetchRationales } from "./api";
+import { askWhy, ensureSymbolExplainers, fetchFileContent, fetchRationales, isDailyLimit } from "./api";
 import type { Annotation, FileContent, GraphNode, LineRationale, SymbolExplainer } from "./types";
 import { AnnotationList, FlowList, type ComponentSelection } from "./DetailPanel";
 import { FileRationalePanel } from "./FileRationalePanel";
@@ -87,6 +87,7 @@ export function SourceViewer({ owner, name, node, annotations, dependents, selec
   const [explainers, setExplainers] = useState<SymbolExplainer[]>([]);
   const [explainersStatus, setExplainersStatus] = useState<"loading" | "done" | "error">("loading");
   const [explainersError, setExplainersError] = useState<string | null>(null);
+  const [explainersLimited, setExplainersLimited] = useState(false);
   const [showExplainers, setShowExplainers] = useState(true);
 
   useEffect(() => {
@@ -124,6 +125,7 @@ export function SourceViewer({ owner, name, node, annotations, dependents, selec
       })
       .catch((e: unknown) => {
         if (cancelled) return;
+        setExplainersLimited(isDailyLimit(e));
         setExplainersError(String((e as { message?: string })?.message ?? e));
         setExplainersStatus("error");
       });
@@ -345,8 +347,8 @@ export function SourceViewer({ owner, name, node, annotations, dependents, selec
                   </>
                 )}
                 {explainersStatus === "error" && (
-                  <p className="source-viewer__explaining source-viewer__explaining--error">
-                    Couldn't generate function explainers: {explainersError}
+                  <p className={`source-viewer__explaining ${explainersLimited ? "source-viewer__explaining--limit" : "source-viewer__explaining--error"}`}>
+                    {explainersLimited ? explainersError : `Couldn't generate function explainers: ${explainersError}`}
                   </p>
                 )}
                 {explainersStatus === "done" && explainers.length === 0 && (

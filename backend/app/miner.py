@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from app import github_client
 from app.audience import AUDIENCE_FRAMING
 from app.errors import GitHubAccessError
-from app.llm import LLM_CONCURRENCY, call_llm, call_with_retry
+from app.llm import LLM_CONCURRENCY, call_llm, call_with_retry, carry_context, split_to_fit
 from app.progress import Reporter
 
 PR_PAGE_SIZE = 100
@@ -179,7 +179,13 @@ def extract_rationales(owner: str, name: str, prs: list[RawPR], reporter: Report
         diff = "" if stated else github_client.pr_diff(owner, name, pr.number)[:4000]
         items.append({"number": pr.number, "title": pr.title, "files": pr.files, "stated": stated, "diff": diff})
 
-    batches = [items[i : i + RATIONALE_BATCH_SIZE] for i in range(0, len(items), RATIONALE_BATCH_SIZE)]
+    # split_to_fit keeps each batch's prompt under the model's long-prompt
+    # threshold, whatever the PR bodies and diffs add up to.
+    batches = [
+        part
+        for i in range(0, len(items), RATIONALE_BATCH_SIZE)
+        for part in split_to_fit(items[i : i + RATIONALE_BATCH_SIZE], _extraction_prompt)
+    ]
 
     def run(batch: list[dict]) -> list[dict]:
         prompt = _extraction_prompt(batch)
@@ -204,7 +210,7 @@ def extract_rationales(owner: str, name: str, prs: list[RawPR], reporter: Report
     done = 0
     if batches:
         with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
-            futures = {pool.submit(run, batch): batch for batch in batches}
+            futures = {pool.submit(carry_context(run), batch): batch for batch in batches}
             for future in as_completed(futures):
                 extractions.extend(future.result())
                 done += len(futures[future])

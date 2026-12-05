@@ -47,15 +47,12 @@ MAX_DESCRIPTION_CHARS = 240
 MAX_LISTING_CHARS = 28_000
 SUMMARY_SNIPPET_CHARS = 150
 MAX_ATTEMPTS = 2
-# Cool sampling: this is a structured-output task where the second run
-# over the same repo should look like the first, not a creative one.
+# Kept for the call signature; the model takes no sampling parameters, so
+# it has no effect (see llm.call_llm).
 TEMPERATURE = 0.2
-# Low reasoning effort: on a repo the size of psf/requests the map takes
-# about 17s at "low" against about 300s at the default, for maps of the same
-# quality (the same kind of groups, real members, sensible labeled flows).
-# The prompt is ~29k characters of listing, and at default effort the model
-# deliberates over all of it at length; the validator below — not the model's
-# care — is what guarantees integrity.
+# Low reasoning effort: the prompt is ~29k characters of listing, and the
+# validator below — not the model's deliberation — is what guarantees
+# integrity.
 EFFORT = "low"
 # A repair round is a whole second model call, so it's reserved for a map
 # that is actually unusable or lost a real share of itself to validation. A
@@ -168,8 +165,8 @@ Return ONLY a JSON object of this exact shape, no prose, no code fence:
 {{
   "groups": [{{"id": "frontend", "label": "Frontend / UI", "description": "one short sentence or null"}}],
   "members": [{{"path": "frontend/src/Viewer.tsx", "group": "frontend"}}],
-  "externals": [{{"id": "ollama_cloud", "label": "Ollama Cloud", "description": "Hosted LLM inference the pipeline calls", "group": null}}],
-  "edges": [{{"from": "frontend/src/Viewer.tsx", "to": "backend/app/main.py", "label": "fetches graph"}}, {{"from": "backend/app/llm.py", "to": "ollama_cloud", "label": "batched prompts"}}]
+  "externals": [{{"id": "claude_api", "label": "Claude API", "description": "Hosted LLM inference the pipeline calls", "group": null}}],
+  "edges": [{{"from": "frontend/src/Viewer.tsx", "to": "backend/app/main.py", "label": "fetches graph"}}, {{"from": "backend/app/llm.py", "to": "claude_api", "label": "batched prompts"}}]
 }}
 Group ids are lowercase snake_case and unique.{repair}
 """

@@ -297,6 +297,18 @@ button { -webkit-tap-highlight-color: transparent; }
   font-weight: 800;
 }
 
+/* A daily limit is not a failure: same box, calm colors. */
+.landing__status--limit {
+  border-color: rgba(226,168,62,.32);
+  background: rgba(226,168,62,.08);
+  color: #e9c98a;
+}
+
+.landing__status--limit > span {
+  background: #e2a83e;
+  color: #1c1505;
+}
+
 .landing__footer {
   margin-top: auto;
   color: #4f5363;
@@ -404,6 +416,12 @@ html[data-theme="light"] .landing__status {
   border-color: rgba(190, 55, 64, .25);
   background: rgba(190, 55, 64, .06);
   color: #b03c44;
+}
+
+html[data-theme="light"] .landing__status--limit {
+  border-color: rgba(160, 110, 20, .3);
+  background: rgba(160, 110, 20, .07);
+  color: #7a5410;
 }
 
 .theme-toggle {

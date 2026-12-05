@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchFixture, pollAnalysis, startAnalysis } from "./api";
+import { fetchFixture, isDailyLimit, pollAnalysis, startAnalysis } from "./api";
 import type { AnalysisProgress as Progress, Graph } from "./types";
 import { AnalysisProgress } from "./AnalysisProgress";
 import { ViewerSkeleton } from "./Skeleton";
@@ -24,6 +24,8 @@ export function App() {
   const [analyzing, setAnalyzing] = useState(false);
   const haveVersion = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  // True when `error` is the daily-limit message rather than a failure.
+  const [limited, setLimited] = useState(false);
   // Starts empty: the input shows a greyed placeholder as an example of the
   // expected shape, not a real value that gets analyzed if you just hit the
   // button.
@@ -93,6 +95,7 @@ export function App() {
     setStatus("loading");
     setStage("");
     setError(null);
+    setLimited(false);
     fetchFixture()
       .then((g) => {
         setGraph(g);
@@ -110,6 +113,7 @@ export function App() {
     setStatus("loading");
     setStage("");
     setError(null);
+    setLimited(false);
     startAnalysis(repoUrl)
       .then((result) => {
         if (result.status === "done" && result.graph) {
@@ -121,6 +125,7 @@ export function App() {
         }
       })
       .catch((e) => {
+        setLimited(isDailyLimit(e));
         setError(String(e.message ?? e));
         setStatus("error");
       });
@@ -233,9 +238,14 @@ export function App() {
         </div>
       </main>
 
-      {status === "error" && (
+      {status === "error" && !limited && (
         <div className="landing__status landing__status--error" role="alert">
           <span aria-hidden="true">!</span>{error}
+        </div>
+      )}
+      {status === "error" && limited && (
+        <div className="landing__status landing__status--limit" role="status">
+          <span aria-hidden="true">i</span>{error}
         </div>
       )}
 
