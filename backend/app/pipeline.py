@@ -277,6 +277,8 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
 
         republish()
         pool = ThreadPoolExecutor(max_workers=LLM_CONCURRENCY + 2)
+        history = None
+        files_done = False
         try:
             if previous is not None:
                 # A partial cache is only ever written once the core is ready.
@@ -349,6 +351,7 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
             if queue.error is not None:
                 raise queue.error
             reporter.finish("background", f"{len(entries) - len(core)} files")
+            files_done = True
             if history is not None:
                 history.result()
             state["complete"] = True
@@ -358,8 +361,13 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
                 raise
             logger.warning("background work for %s/%s stopped early: %s", owner, name, e.__class__.__name__)
             reason = str(e) if isinstance(e, PipelineError) else "an unexpected error"
-            reporter.finish("background", "stopped early", status="skipped")
-            reporter.event(f"background work stopped early ({reason}); open the repository again to resume", kind="error")
+            if files_done:
+                # Every file is summarized; only the pull request history is missing.
+                reporter.finish("history", "could not be read", status="skipped")
+                reporter.event(f"pull request history could not be read ({reason}); open the repository again to retry", kind="error")
+            else:
+                reporter.finish("background", "stopped early", status="skipped")
+                reporter.event(f"background work stopped early ({reason}); open the repository again to resume", kind="error")
         finally:
             pool.shutdown(wait=True)
 

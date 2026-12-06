@@ -19,7 +19,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from app import jobs, limits, llm, main, pipeline
-from app.errors import LLMBillingError
+from app.errors import GitHubAccessError, LLMBillingError
 from app.miner import RawPR
 from app.parser import ParsedNode
 from app.progress import Reporter
@@ -203,6 +203,22 @@ class FailureTests(PipelineCase):
         self.assertLess(len(self.summarized(graph)), len(FILES))
         self.assertEqual(graph["architecture"], MAP)
         self.assertFalse(pipeline.is_complete(pipeline.load_cached(REPO)))
+        self.assertEqual(sum("outcome=incomplete" in line for line in logs.output), 1)
+
+    def test_a_failure_reading_pull_requests_keeps_every_summary_and_is_reported_on_its_own_stage(self) -> None:
+        self.miner.side_effect = GitHubAccessError("GitHub refused access to octo/demo.")
+        reporter = Reporter()
+        with self.assertLogs("repo_explorer.analysis", level="INFO") as logs:
+            graph = pipeline.run_pipeline(REPO, reporter=reporter)
+        self.assertEqual(self.summarized(graph), set(FILES))
+        self.assertEqual(graph["architecture"], MAP)
+        self.assertFalse(graph["complete"])
+        cached = pipeline.load_cached(REPO)
+        self.assertFalse(pipeline.is_complete(cached))
+        self.assertFalse(cached["history_complete"])
+        stages = {stage["key"]: stage["status"] for stage in reporter.snapshot()["stages"]}
+        self.assertEqual(stages["background"], "done")
+        self.assertEqual(stages["history"], "skipped")
         self.assertEqual(sum("outcome=incomplete" in line for line in logs.output), 1)
 
 
