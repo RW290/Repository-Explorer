@@ -113,6 +113,8 @@
   font-size: .54rem;
   letter-spacing: .08em;
 }
+/* The map has the same hint in its own legend, and a wide map reaches this corner. */
+.viewer:not(.viewer--pannable)::before { display: none; }
 
 .world {
   position: absolute;
