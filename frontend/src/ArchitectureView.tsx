@@ -246,7 +246,13 @@ export function ArchitectureView({
   onSelectGroup,
 }: Props) {
   const [allImports, setAllImports] = useState(false);
-  const model = useMemo(() => buildModel(architecture, nodes, allImports), [architecture, nodes, allImports]);
+  const built = useMemo(() => buildModel(architecture, nodes, allImports), [architecture, nodes, allImports]);
+  // While an analysis is still filling in, `nodes` is replaced on every poll.
+  // The map is redrawn only when what it shows has changed, not on each one:
+  // a redraw takes longer than the gap between two polls.
+  const signature = useMemo(() => JSON.stringify(built), [built]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const model = useMemo(() => built, [signature]);
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);

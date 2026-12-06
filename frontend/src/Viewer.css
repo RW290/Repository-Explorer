@@ -233,37 +233,68 @@
 .file-rationale__submit:disabled { cursor: default; opacity: .6; }
 .file-rationale__error { margin: 8px 0 0; color: #f0787d; font-size: .7rem; }
 
-/* The project overview is screen-space, not part of .world: laid directly
-   over the canvas background with no card chrome. Keep max-height in step with
-   OVERVIEW_BAND_REMAINDER in Viewer.tsx, which reserves the rest of the
-   viewport for the graph. */
-.overview-card {
+/* The left dock: a column beside the graph that holds the project overview
+   and, under it while the core files are being summarized, the progress HUD.
+   The graph is fitted to the width that is left (DOCK_INSET in Viewer.tsx),
+   so nothing in the dock sits on top of it. */
+.viewer__dock {
   position: absolute;
-  top: 74px;
-  left: 50%;
-  z-index: 8;
-  width: min(1160px, calc(100vw - 48px));
-  max-height: 38vh;
+  top: 68px;
+  bottom: 18px;
+  left: 20px;
+  z-index: 13;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 420px;
+  max-width: calc(100vw - 40px);
+  pointer-events: none;
+}
+.viewer__dock > * { pointer-events: auto; }
+.overview-panel {
+  position: relative;
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 20px 22px 18px;
   overflow-y: auto;
-  /* Floor inside the scroll area so the last control isn't bisected by the
-     clip edge — a half-cut button reads as a rendering bug, not as "scroll". */
-  padding: 0 4px 16px 0;
-  transform: translateX(-50%);
+  border: 1px solid #303343;
+  border-radius: 14px;
+  background: #11121a;
+  box-shadow: 0 18px 50px rgba(0,0,0,.35);
   cursor: default;
   scrollbar-width: thin;
   scrollbar-color: rgba(150,140,210,.35) transparent;
-  /* Fade the last line out rather than slicing it mid-sentence at the clip
-     edge. A mask works here where a gradient overlay wouldn't: the canvas
-     behind this is a patterned, theme-dependent background, so there's no
-     single colour to fade into. */
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent);
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent);
 }
-.overview-card::-webkit-scrollbar { width: 7px; }
-.overview-card::-webkit-scrollbar-thumb { border-radius: 4px; background: rgba(150,140,210,.35); }
+.overview-panel__close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border: 1px solid #303240;
+  border-radius: 7px;
+  background: #1d1e29;
+  color: #9da0b0;
+  cursor: pointer;
+  font-size: 1rem;
+}
+.overview-panel__close:hover { color: #fff; border-color: #7670ba; }
+/* Too narrow for a column beside the graph: the overview becomes a sheet
+   over it, as wide as the screen allows and no taller than it needs. */
+@media (max-width: 899px) {
+  .viewer__dock { right: 20px; width: auto; }
+  .overview-panel { max-height: 62vh; }
+}
+@media (max-width: 620px) {
+  .viewer__dock { top: 108px; right: 14px; bottom: 14px; left: 14px; max-width: none; }
+}
+.overview-panel::-webkit-scrollbar { width: 7px; }
+.overview-panel::-webkit-scrollbar-thumb { border-radius: 4px; background: rgba(150,140,210,.35); }
 .overview-card__kind { margin-bottom: 7px; color: #65d8c4; font-family: "DM Mono", monospace; font-size: .6rem; letter-spacing: .14em; text-transform: uppercase; }
-.overview-card__title { margin: 0 0 9px; color: #f5f3ff; font-size: 1.75rem; font-weight: 800; letter-spacing: -.02em; word-break: break-word; }
-.overview-card__text { width: 100%; margin: 0; color: #d9dae5; font-size: .92rem; line-height: 1.5; }
+.overview-card__title { margin: 0 34px 10px 0; color: #f5f3ff; font-size: 1.45rem; font-weight: 800; letter-spacing: -.02em; word-break: break-word; }
+.overview-card__text { width: 100%; margin: 0; color: #d9dae5; font-size: .86rem; line-height: 1.55; }
 .overview-card__text p { margin: 0; }
 .overview-card__text p + p { margin-top: 10px; }
 .overview-card__qa { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,.08); display: flex; flex-direction: column; gap: 8px; }
@@ -463,10 +494,6 @@ html[data-theme="light"] .overview-card__input {
   background: #fff;
   color: #273142;
 }
-/* No card surface to theme any more — the overview is bare text over the
-   canvas — so light mode only needs the scrollbar thumb and text colors. */
-html[data-theme="light"] .overview-card { scrollbar-color: rgba(90,78,160,.3) transparent; }
-html[data-theme="light"] .overview-card::-webkit-scrollbar-thumb { background: rgba(90,78,160,.3); }
 html[data-theme="light"] .overview-card__kind { color: #168b7a; }
 html[data-theme="light"] .overview-card__title { color: #24213b; }
 html[data-theme="light"] .overview-card__text,
@@ -602,43 +629,6 @@ html[data-theme="light"] .rich__block {
 }
 .arch-placeholder__link:hover { color: #d2ceff; }
 
-/* Project overview as a dismissible drawer over the map (in folders mode it
-   owns the top band instead — see .overview-card). */
-.overview-drawer {
-  position: absolute;
-  top: 66px;
-  left: 20px;
-  z-index: 9;
-  width: min(560px, calc(100vw - 40px));
-  max-height: calc(100vh - 100px);
-  padding: 18px 20px 16px;
-  overflow-y: auto;
-  border: 1px solid #303343;
-  border-radius: 14px;
-  background: rgba(17, 18, 26, .95);
-  box-shadow: 0 18px 50px rgba(0,0,0,.35);
-  backdrop-filter: blur(14px);
-  scrollbar-width: thin;
-}
-.overview-drawer .overview-card__title { font-size: 1.3rem; }
-.overview-drawer .overview-card__text { font-size: .84rem; }
-.overview-drawer__close {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  display: grid;
-  width: 26px;
-  height: 26px;
-  place-items: center;
-  border: 1px solid #303240;
-  border-radius: 7px;
-  background: #1d1e29;
-  color: #9da0b0;
-  cursor: pointer;
-  font-size: 1rem;
-}
-.overview-drawer__close:hover { color: #fff; border-color: #7670ba; }
-
 /* Component block at the top of the detail panel when a map node is selected. */
 .detail-panel__component { margin-top: 6px; padding-bottom: 14px; border-bottom: 1px solid #22242d; }
 .detail-panel__group-desc { margin: 18px 0 0; color: #8f93a6; font-size: .74rem; font-style: italic; line-height: 1.5; }
@@ -674,7 +664,6 @@ html[data-theme="light"] .rich__block {
 
 @media (max-width: 620px) {
   .arch-frame--panel-open { right: 0; bottom: 54%; }
-  .overview-drawer { top: 60px; left: 14px; width: calc(100vw - 28px); }
   .mode-switch { margin-left: 2px; }
 }
 
@@ -692,13 +681,15 @@ html[data-theme="light"] .arch-placeholder p { color: #6b7386; }
 html[data-theme="light"] .arch-placeholder__error { color: #b93b47 !important; }
 html[data-theme="light"] .arch-placeholder__link { color: #6253bd; }
 html[data-theme="light"] .arch-placeholder__link:hover { color: #463696; }
-html[data-theme="light"] .overview-drawer {
+html[data-theme="light"] .overview-panel {
   border-color: #e0e4ec;
-  background: rgba(255,255,255,.96);
+  background: #fff;
   box-shadow: 0 14px 44px rgba(44, 62, 92, .14);
+  scrollbar-color: rgba(90,78,160,.3) transparent;
 }
-html[data-theme="light"] .overview-drawer__close { border-color: #dfe3eb; background: #f5f6f9; color: #7a8494; }
-html[data-theme="light"] .overview-drawer__close:hover { color: #44349e; border-color: #aaa0ed; }
+html[data-theme="light"] .overview-panel::-webkit-scrollbar-thumb { background: rgba(90,78,160,.3); }
+html[data-theme="light"] .overview-panel__close { border-color: #dfe3eb; background: #f5f6f9; color: #7a8494; }
+html[data-theme="light"] .overview-panel__close:hover { color: #44349e; border-color: #aaa0ed; }
 html[data-theme="light"] .detail-panel__component,
 html[data-theme="light"] .detail-panel__flows li { border-bottom-color: #edf0f4; }
 html[data-theme="light"] .detail-panel__component-type,
@@ -733,8 +724,13 @@ html[data-theme="light"] .world .node[data-lang] {
 }
 html[data-theme="light"] .world .node[data-lang] .node__name { color: var(--tone-text); }
 
-/* Live analysis: a card whose summary hasn't been written yet shimmers where
-   the text will go, so "pending" reads differently from "empty". */
+/* A card whose summary hasn't been written yet is muted, with a dashed
+   outline, and shimmers where the text will go while the analysis is running,
+   so "pending" reads differently from "empty". */
+.world .node--pending { border-style: dashed; background: rgba(24, 25, 35, .6); box-shadow: none; }
+.world .node--pending .node__name { opacity: .62; }
+.viewer:not(.viewer--live) .node__summary--pending span { animation: none; }
+html[data-theme="light"] .world .node--pending { background: rgba(255,255,255,.55); box-shadow: none; }
 .node__summary--pending { display: flex !important; flex-direction: column; gap: 4px; margin-top: 9px; }
 .node__summary--pending span {
   display: block;
@@ -766,7 +762,8 @@ html[data-theme="light"] .detail-panel__summary--pending { color: #7d8796; }
   position: absolute;
   top: 16px;
   left: 20px;
-  z-index: 12;
+  /* Above the dock: the progress pill's stage list drops down over it. */
+  z-index: 16;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -860,6 +857,5 @@ html[data-theme="light"] .view-switch__key { border-color: #dcdfe8; color: #9aa3
 html[data-theme="light"] .viewer__recenter { border-color: #e0e4ec; background: rgba(255,255,255,.92); color: #5d4ac3; box-shadow: 0 8px 24px rgba(44,62,92,.1); }
 html[data-theme="light"] .viewer__recenter:hover { border-color: #aaa0ed; color: #2f2480; }
 
-.overview-card--pending { mask-image: none; -webkit-mask-image: none; overflow: hidden; }
-.overview-card--pending .skeleton { height: 11px; }
+.overview-panel .skeleton { height: 11px; }
 .file-rationale__pending { margin-top: 12px; }

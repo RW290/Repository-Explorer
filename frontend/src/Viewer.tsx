@@ -2,8 +2,8 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSPropertie
 import type { AnalysisProgress as Progress, Architecture, Graph, GraphNode } from "./types";
 import { AnalysisProgress } from "./AnalysisProgress";
 import { ArchitectureAsk, type AskFocus } from "./ArchitectureAsk";
-import { computeLayout, fitScale, repoViewCenter } from "./layout";
-import { buildArchitecture, parseRepoUrl } from "./api";
+import { computeLayout, fitScale, repoViewCenter, type Area } from "./layout";
+import { buildArchitecture, parseRepoUrl, prioritizeFile } from "./api";
 import { DetailPanel, type ComponentSelection } from "./DetailPanel";
 import { labelOf, languageOf, legendFor, toneOf } from "./languages";
 import { ProjectOverview } from "./ProjectOverview";
@@ -26,13 +26,27 @@ type Level = "repo" | "folder" | "file";
 type Mode = "map" | "folders";
 
 const PANEL_WIDTH = 360;
-// Share of the viewport height left to the folder grid once the compact project
-// overview claims the top of the screen. Mirrors the overview's max-height
-// in Viewer.css — keep the two in step.
-const OVERVIEW_BAND_REMAINDER = 0.5;
-// Where the folder grid's center lands vertically at repo level when the
-// overview is present: below the compact overview, with room for the graph.
-const FOLDER_BAND_CENTER = 0.78;
+// The left dock holds the project overview (and, on the map, the Ask panel):
+// a 420px column 20px from the edge, with the graph starting 12px after it.
+// Keep in step with .viewer__dock in Viewer.css and .arch-frame--ask-open.
+const DOCK_INSET = 452;
+// Narrower than this and a docked panel would leave the graph no room, so it
+// lies over the graph as a sheet instead.
+const DOCK_MIN_VIEWPORT = 900;
+// Height of the strip the breadcrumbs and the Map / Folders switch sit in.
+const TOPBAR_HEIGHT = 72;
+// Gutter around the folder grid at repo level. Clears the legend below it.
+const REPO_MARGIN = 44;
+
+function useViewport(): Area {
+  const [size, setSize] = useState<Area>(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  useEffect(() => {
+    const onResize = () => setSize({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return size;
+}
 
 function truncate(text: string, max: number): string {
   const firstSentence = text.split(/(?<=[.!?])\s/)[0] ?? text;
@@ -49,10 +63,11 @@ interface Props {
    * `graph` is then partial (structure first, summaries and the map still to
    * come) and is replaced by a fuller one on every poll. */
   live?: Progress | null;
+  /** The running analysis, so opening a file can ask for its summary next. */
+  jobId?: string | null;
 }
 
-export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Props) {
-  const positions = useMemo(() => computeLayout(graph.nodes), [graph.nodes]);
+export function Viewer({ graph, onBack, theme, onToggleTheme, live = null, jobId = null }: Props) {
   const byId = useMemo(() => {
     const map = new Map<string, GraphNode>();
     graph.nodes.forEach((n) => map.set(n.id, n));
@@ -66,8 +81,8 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
   // analyzed before the map stage existed — ask the backend once), or be
   // impossible (fixture without one). Only the last forces the folder grid.
   const [architecture, setArchitecture] = useState<Architecture | null>(graph.architecture);
-  // "pending": an analysis is still running and the map is its last stage,
-  // so there's nothing to ask the backend for yet.
+  // "pending": an analysis is still running and hasn't built the map yet (it
+  // follows the core files), so there's nothing to ask the backend for.
   const [mapStatus, setMapStatus] = useState<"idle" | "loading" | "pending" | "error" | "unavailable">(
     graph.architecture ? "idle" : live ? "pending" : repo ? "loading" : "unavailable",
   );
@@ -80,6 +95,9 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
   // at the top level, since it's the view they'd have landed on.
   useEffect(() => {
     if (!graph.architecture || graph.architecture === architecture) return;
+    // Every poll carries a new copy of the same map. Keeping the one already
+    // on screen spares it a redraw.
+    if (architecture && JSON.stringify(graph.architecture) === JSON.stringify(architecture)) return;
     setArchitecture(graph.architecture);
     setMapStatus("idle");
     if (mapStatus === "pending" && level === "repo" && !selectedNodeId) setMode("map");
@@ -119,36 +137,49 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedComponentId, setSelectedComponentId] = useState<string | null>(null);
   const [viewingSource, setViewingSource] = useState(false);
-  const [showOverview, setShowOverview] = useState(false);
+  // The project overview is a panel docked on the left, open on first load.
+  // It collapses to the "◎ overview" button in the breadcrumbs.
+  const [overviewOpen, setOverviewOpen] = useState(() => window.innerWidth >= DOCK_MIN_VIEWPORT);
   // The architecture Ask panel, and the map section (group box) it may be
   // focused on. A selected node takes precedence over a selected group.
   const [askOpen, setAskOpen] = useState(false);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
 
-  const viewportW = typeof window !== "undefined" ? window.innerWidth : 1200;
-  const viewportH = typeof window !== "undefined" ? window.innerHeight : 800;
+  const viewport = useViewport();
+  const viewportW = viewport.w;
+  const viewportH = viewport.h;
+  const overviewPending = Boolean(live && repo && !graph.overview);
+  const hasOverview = hasOverviewCard || overviewPending;
+  // Docked, the overview takes its column and the graph gets the rest of the
+  // width. On a narrow screen it lies over the graph instead.
+  const leftInset = overviewOpen && hasOverview && viewportW >= DOCK_MIN_VIEWPORT ? DOCK_INSET : 0;
   // The detail panel opens as soon as we leave repo level (folder/file clicks both select),
   // so frame against the panel-open canvas width for both zoomed levels.
   const canvasW = level === "repo" ? viewportW : viewportW - PANEL_WIDTH;
+  // What each grid has to itself: the folder grid at repo level, and a
+  // folder's files once the detail panel is open beside them. The grids take
+  // their shape from these, so they are laid out again when the window is
+  // resized or the overview is opened or collapsed.
+  const repoArea = useMemo<Area>(
+    () => ({ w: Math.max(320, viewportW - leftInset), h: Math.max(240, viewportH - TOPBAR_HEIGHT) }),
+    [viewportW, viewportH, leftInset],
+  );
+  const folderArea = useMemo<Area>(
+    () => ({ w: Math.max(320, viewportW - PANEL_WIDTH), h: Math.max(240, viewportH - TOPBAR_HEIGHT) }),
+    [viewportW, viewportH],
+  );
+  const positions = useMemo(() => computeLayout(graph.nodes, repoArea, folderArea), [graph.nodes, repoArea, folderArea]);
 
   const topFolderPositions = useMemo(
     () => graph.nodes.filter((n) => n.parent === null).map((n) => positions[n.id]),
     [graph.nodes, positions],
   );
   const repoCenter = useMemo(() => repoViewCenter(topFolderPositions), [topFolderPositions]);
-  // When there's an overview to show, it owns the upper part of the screen as
-  // a fixed overlay and the folder grid gets the band beneath it. Fitting the
-  // folders to that band (rather than the whole viewport) is what keeps the
-  // two from colliding without the overview having to shrink as folders are
-  // added.
-  const folderBandH = hasOverviewCard ? viewportH * OVERVIEW_BAND_REMAINDER : viewportH;
   // The floor is only there to stop absurd shrinkage, not to hold cards at
-  // full size: a floor near 1.0 can't fit six folders into the band on a
-  // 1280x720 screen, and the bottom row runs off-canvas. Roomy screens land
-  // near the 1.35 ceiling on their own.
+  // full size. Roomy screens land near the 1.35 ceiling on their own.
   const repoScale = useMemo(
-    () => fitScale(topFolderPositions, canvasW, folderBandH, 0.5, 1.35),
-    [topFolderPositions, canvasW, folderBandH],
+    () => fitScale(topFolderPositions, repoArea.w, repoArea.h, 0.45, 1.35, REPO_MARGIN),
+    [topFolderPositions, repoArea],
   );
 
   const childrenByParent = useMemo(() => {
@@ -197,8 +228,11 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
         : positions[selectedNodeId ?? ""]) ?? repoCenter;
   const scale = level === "repo" ? repoScale : level === "folder" ? folderScale : fileScale;
 
-  const tx = canvasW / 2 - target.x * scale;
-  const focusY = level === "repo" && hasOverviewCard ? viewportH * FOLDER_BAND_CENTER : viewportH / 2;
+  // At repo level the camera centers the grid in what the top bar and the
+  // docked overview leave free.
+  const focusX = level === "repo" ? leftInset + repoArea.w / 2 : canvasW / 2;
+  const focusY = level === "repo" ? TOPBAR_HEIGHT + repoArea.h / 2 : viewportH / 2;
+  const tx = focusX - target.x * scale;
   const ty = focusY - target.y * scale;
 
   // --- Free camera over the folder view -----------------------------------
@@ -304,6 +338,15 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
 
   const showMap = mode === "map" && level === "repo";
 
+  // A file opened before its summary is written goes to the front of the
+  // analysis queue. Keyed on the selection, not the graph, which is replaced
+  // on every poll.
+  useEffect(() => {
+    const node = selectedNodeId ? byId.get(selectedNodeId) : undefined;
+    if (jobId && node?.type === "file" && !node.summary) void prioritizeFile(jobId, node.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId, selectedNodeId]);
+
   function isVisible(node: GraphNode): boolean {
     if (showMap) return false;
     if (level === "repo") return node.parent === null;
@@ -370,7 +413,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
     setSelectedComponentId(null);
     setSelectedNodeId(null);
     setViewingSource(false);
-    setShowOverview(false);
+    setOverviewOpen(false);
     setAskOpen(true);
   }
 
@@ -400,7 +443,6 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
   }
 
   function goToFolders() {
-    setShowOverview(false);
     setMode("folders");
     if (!showMap) return;
     const current = selectedNodeId ? byId.get(selectedNodeId) : undefined;
@@ -525,6 +567,10 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
   const legend = legendFor(legendPaths, theme);
 
   const canShowMap = mapStatus !== "unavailable";
+  const overviewShown = level === "repo" && overviewOpen && hasOverview;
+  // Once the core files and the map are in, the progress HUD gives way to a
+  // pill in the top bar that shows the background files filling in.
+  const coreReady = live?.phase === "core_ready" || live?.phase === "done";
 
   // "M" flips between the two views from anywhere, unless the reader is
   // typing a question or reading source.
@@ -544,7 +590,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
   });
 
   return (
-    <div className={`viewer ${showMap ? "" : "viewer--pannable"}`} ref={viewerRef}>
+    <div className={`viewer ${showMap ? "" : "viewer--pannable"} ${live ? "viewer--live" : ""}`} ref={viewerRef}>
       <div className={`viewer__topbar ${panelOpen ? "viewer__topbar--panel-open" : ""}`}>
       <div className="breadcrumbs">
         <button onClick={onBack} title="Back to repo picker">
@@ -581,21 +627,22 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
             className={`breadcrumbs__ask ${askOpen ? "active" : ""}`}
             onClick={() => {
               setAskOpen((v) => !v);
-              setShowOverview(false);
+              setOverviewOpen(false);
             }}
             title="Ask a question about this architecture"
           >
             ✦ ask
           </button>
         )}
-        {showMap && hasOverviewCard && (
+        {level === "repo" && hasOverview && (
           <button
-            className={`breadcrumbs__overview ${showOverview ? "active" : ""}`}
+            className={`breadcrumbs__overview ${overviewOpen ? "active" : ""}`}
             onClick={() => {
-              setShowOverview((v) => !v);
+              setOverviewOpen((v) => !v);
               setAskOpen(false);
             }}
-            title="Project overview"
+            title={overviewOpen ? "Collapse the project overview" : "Show the project overview"}
+            aria-expanded={overviewOpen}
           >
             ◎ overview
           </button>
@@ -615,7 +662,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
             onClick={goToMap}
             title={
               mapStatus === "pending"
-                ? "The map is built last — it unlocks when the analysis finishes"
+                ? "The map is built from the core files. It unlocks as soon as they are summarized"
                 : "Architecture map: files grouped into semantic layers, with the flows between them (M)"
             }
           >
@@ -635,6 +682,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
           <kbd className="view-switch__key" aria-hidden="true">M</kbd>
         </div>
       )}
+      {live && coreReady && <AnalysisProgress progress={live} variant="pill" />}
       </div>
       <div className={`viewer__tools ${panelOpen ? "viewer__tools--panel-open" : ""}`}>
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
@@ -658,7 +706,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
         <Suspense fallback={<MapSkeleton />}>
           <div
             className={`arch-frame ${panelOpen ? "arch-frame--panel-open" : ""} ${
-              askOpen && repo ? "arch-frame--ask-open" : ""
+              (askOpen && repo) || overviewShown ? "arch-frame--ask-open" : ""
             }`}
           >
             <ArchitectureView
@@ -718,10 +766,13 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
           const visible = isVisible(node);
           const isSelected = node.id === selectedNodeId;
           const preview = level === "repo" && node.type === "folder" ? childrenByParent.get(node.id) ?? [] : null;
+          // No summary yet: the analysis is still getting to this file, or it
+          // stopped part way and picks the file up on the next open.
+          const pending = node.type === "file" && !node.summary && (Boolean(live) || graph.complete === false);
           return (
             <div
               key={node.id}
-              className={`node node--${nodeCategory(node)} ${isSelected ? "node--selected" : ""}`}
+              className={`node node--${nodeCategory(node)} ${isSelected ? "node--selected" : ""} ${pending ? "node--pending" : ""}`}
               data-lang={node.type === "file" ? labelOf(node.id) ?? undefined : undefined}
               style={{
                 ...toneVars(node),
@@ -736,8 +787,8 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
               {level !== "repo" && node.type === "file" && node.summary && (
                 <div className="node__summary">{truncate(node.summary, 70)}</div>
               )}
-              {visible && level !== "repo" && node.type === "file" && !node.summary && live && (
-                <div className="node__summary node__summary--pending" aria-label="Summary being written">
+              {visible && level !== "repo" && pending && (
+                <div className="node__summary node__summary--pending" aria-label="Summary not written yet">
                   <span /><span />
                 </div>
               )}
@@ -769,7 +820,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
           onAskAbout={
             showMap && repo && selection
               ? () => {
-                  setShowOverview(false);
+                  setOverviewOpen(false);
                   setAskOpen(true);
                 }
               : undefined
@@ -809,7 +860,7 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
               showMap && selection
                 ? () => {
                     setViewingSource(false);
-                    setShowOverview(false);
+                    setOverviewOpen(false);
                     setAskOpen(true);
                   }
                 : undefined
@@ -830,31 +881,32 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null }: Pro
         />
       )}
 
-      {live && !viewingSource && <AnalysisProgress progress={live} variant="hud" compact={level !== "repo"} />}
-
-      {live && repo && !graph.overview && level === "repo" && !showMap && (
-        <div className="overview-card overview-card--pending" aria-label="Project overview is being written">
-          <div className="overview-card__kind">Project overview</div>
-          <h2 className="overview-card__title">{repo.name}</h2>
-          <SkeletonLines lines={5} />
-        </div>
-      )}
-      {hasOverviewCard && level === "repo" && !showMap && (
-        <ProjectOverview owner={repo!.owner} name={repo!.name} overview={graph.overview} />
-      )}
-      {hasOverviewCard && showMap && showOverview && (
-        <div className="overview-drawer">
-          <button className="overview-drawer__close" onClick={() => setShowOverview(false)} aria-label="Close overview">
-            ×
-          </button>
-          <ProjectOverview
-            owner={repo!.owner}
-            name={repo!.name}
-            overview={graph.overview}
-            style={{ position: "static", width: "auto", maxHeight: "none", transform: "none", maskImage: "none", WebkitMaskImage: "none", padding: 0 }}
-          />
-        </div>
-      )}
+      <div className="viewer__dock">
+        {overviewShown && (
+          <aside className="overview-panel" aria-label="Project overview">
+            <button
+              className="overview-panel__close"
+              onClick={() => setOverviewOpen(false)}
+              aria-label="Collapse the overview"
+              title="Collapse (the ◎ overview button brings it back)"
+            >
+              ×
+            </button>
+            {hasOverviewCard ? (
+              <ProjectOverview owner={repo!.owner} name={repo!.name} overview={graph.overview} />
+            ) : (
+              <div className="overview-card" aria-label="Project overview is being written">
+                <div className="overview-card__kind">Project overview</div>
+                <h2 className="overview-card__title">{repo!.name}</h2>
+                <SkeletonLines lines={5} />
+              </div>
+            )}
+          </aside>
+        )}
+        {live && !coreReady && !viewingSource && (
+          <AnalysisProgress progress={live} variant="hud" compact={level !== "repo"} />
+        )}
+      </div>
     </div>
   );
 }
