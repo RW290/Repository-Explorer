@@ -16,6 +16,9 @@ from merged pull requests.
 - Function-level explainers for Python, JavaScript and TypeScript
 - Questions about a code range, a file, the project overview, or the architecture map
 - Progressive loading: the graph appears within seconds and fills in as analysis runs
+- Prioritized analysis: the most important files are summarized first and the
+  architecture map is built from them, so a large repository is usable in a
+  minute or two while the rest is summarized in the background
 
 ## Repository layout
 
@@ -43,7 +46,9 @@ replit.md         Replit workspace setup
 | `progress.py` | Stage and event reporting for running jobs |
 | `github_client.py` | GitHub REST/GraphQL access and cloning |
 | `imports.py` | Static import resolution across languages |
-| `parser.py` | File summaries and project overview |
+| `parser.py` | Cloning, file discovery, graph nodes and the project overview |
+| `priority.py` | Scores files by importance and picks the core set |
+| `summaries.py` | File summaries, and the queue that workers pull batches from |
 | `miner.py` | Pull request fetching and rationale extraction |
 | `merge.py` | Attaches PR annotations to file nodes |
 | `architecture.py` | Architecture map generation and validation |
@@ -58,12 +63,48 @@ replit.md         Replit workspace setup
 ### Analysis pipeline
 
 ```
-clone → resolve imports → ┬ summarize files      ┐
-                          ├ mine pull requests   ├→ merge → map architecture → cache
-                          └ write overview       ┘
+clone → resolve imports → score files
+  phase 1 (core):       ┬ summarize the core files ┐
+                        └ write overview           ┴→ map architecture → cache (complete: false)
+  phase 2 (background): ┬ summarize the other files, in score order ┐
+                        └ mine pull requests                        ┴→ merge → cache (complete: true)
 ```
 
-Completed graphs are cached in `backend/.cache/` (gitignored).
+**Scoring** (`priority.py`). Every file gets a score: 3 points for each file
+that imports it, 1 for each file it imports, 6 for an entry-point name
+(`main`, `app`, `index`, `server`, `cli`, `__main__`, `routes`), 10 if a
+README, `package.json` or `pyproject.toml` points at it, 4 for being source
+code, and 2 for sitting in a main folder such as `src` or `backend`. Tests,
+fixtures, examples, docs, generated code, migrations and vendored files lose
+1000 points, which puts them at the end of the list.
+
+**The core set.** The highest-scoring files, capped at `CORE_MAX_FILES` (40)
+or `CORE_MAX_SHARE` (25%) of the repository, whichever is smaller, and never
+fewer than `CORE_MIN_FILES` (12). No single top-level folder takes more than
+half of the set while other folders still have files worth reading.
+
+**The queue** (`summaries.py`). All files wait in one queue, core files
+first, then the rest in score order. `LLM_CONCURRENCY` workers pull batches
+from the front. When the core files are done the map is built from their
+summaries, the job's `phase` becomes `core_ready`, and the graph is cached
+with `complete: false`. Pull request mining starts at that point, so the
+core phase has every model slot to itself. The background phase republishes
+the graph as batches land and rewrites the cache about once a minute.
+
+**Bumping.** Opening a file whose summary is not written yet moves it to the
+front of the queue (`POST /api/analyze/{job_id}/prioritize`).
+
+**Resuming.** A cache with `complete: false` is not treated as finished.
+Opening that repository again shows what is there straight away and starts a
+job that summarizes only the files still missing (and mines pull requests if
+that had not finished). A second request for a repository that is already
+being analyzed joins the running job instead of starting another.
+
+If background work fails after the core is ready, the job still ends with
+the graph it has, the cache stays `complete: false`, and the next open picks
+up where it stopped. The usage line is logged once, when the whole run ends.
+
+Graphs are cached in `backend/.cache/` (gitignored).
 
 ### Model
 
@@ -101,7 +142,7 @@ midnight US Eastern time.
 
 | Cap | Counts | Does not count |
 |---|---|---|
-| `DAILY_ANALYSIS_CAP` (default 20) | A full pipeline run: a repository with no cached graph, or a forced refresh | Opening a cached repository; the edges-only refresh; the fixture demo |
+| `DAILY_ANALYSIS_CAP` (default 20) | A full pipeline run: a repository with no cached graph, or a forced refresh | Opening a cached repository; resuming a partly analyzed one; joining an analysis that is already running; the edges-only refresh; the fixture demo |
 | `DAILY_QUESTION_CAP` (default 300) | A new answer to a question; function explainers for a file that has none stored; an architecture map built on request | Reading stored answers, explainers or a stored map |
 
 At a cap the API answers `429` with a plain message, and the frontend shows
@@ -133,13 +174,13 @@ Only imports that resolve to a file in the repository become edges.
 | File | Responsibility |
 |---|---|
 | `App.tsx` | Landing page and analysis lifecycle |
-| `Viewer.tsx`, `layout.ts` | Folder/file graph view |
+| `Viewer.tsx`, `layout.ts` | Folder/file graph view; grids sized to the space left beside the docked overview |
 | `ArchitectureView.tsx`, `mermaid.ts` | Architecture map (Mermaid + ELK) |
 | `ArchitectureAsk.tsx` | Question panel for the map |
 | `SourceViewer.tsx`, `highlight.ts` | Source view with explainers, overview and questions |
 | `DetailPanel.tsx` | Details for folders and external systems |
-| `ProjectOverview.tsx` | Project overview panel |
-| `AnalysisProgress.tsx` | Stage tracker for running analyses |
+| `ProjectOverview.tsx` | Project overview, shown in a panel docked on the left |
+| `AnalysisProgress.tsx` | Stage tracker for running analyses; a small pill once the core phase is done |
 | `Skeleton.tsx`, `Spinner.tsx` | Loading states |
 | `languages.ts` | File-kind colors |
 | `api.ts`, `types.ts` | API client and shared types |
@@ -154,6 +195,7 @@ One `Graph` per repository (`backend/app/models.py`, mirrored in
   "repo_url": "https://github.com/owner/name",
   "overview": "…",
   "resolver_version": 2,
+  "complete": true,                              // false while background summaries are still missing
   "nodes": [{
     "id": "src/auth/session.py",
     "type": "file",                              // or "folder"
@@ -188,8 +230,9 @@ One `Graph` per repository (`backend/app/models.py`, mirrored in
 | `GET /health` | Liveness check |
 | `GET /api/graph` | Fixture demo graph |
 | `GET /api/graph?repo_url=…` | Synchronous analysis; counts against the analysis cap when the repository is not cached |
-| `POST /api/analyze` `{repo_url, force_refresh?}` | Returns a cached graph or starts a job; `429` at the daily analysis cap |
-| `GET /api/analyze/{job_id}?have=N` | Job status, progress and (partial) graph |
+| `POST /api/analyze` `{repo_url, force_refresh?}` | Returns a cached graph, joins a running job, resumes a partly analyzed repository, or starts a job; `429` at the daily analysis cap |
+| `GET /api/analyze/{job_id}?have=N` | Job status, `phase` (`core`, `core_ready`, `done`), progress and (partial) graph |
+| `POST /api/analyze/{job_id}/prioritize` `{path}` | Summarize this file next |
 | `POST /api/repos/{owner}/{name}/architecture` | Build the map for a cached graph |
 | `POST /api/repos/{owner}/{name}/symbol-explainers` `{path}` | Function explainers for a file |
 | `GET /api/repos/{owner}/{name}/file?path=…` | File source from GitHub |
@@ -256,6 +299,8 @@ daily caps are what bound its cost.
 - Function explainers cover Python, JavaScript and TypeScript only.
 - PR history covers the 40 most recently updated merged PRs.
 - The folder view is two levels deep.
+- The architecture map is built from the core files' summaries and is not
+  rebuilt when the background phase ends.
 - Public GitHub repositories only.
 - The daily caps do not hold across cold starts or instances on the hosted
   deployment. A published Replit app's filesystem is not persistent, and
