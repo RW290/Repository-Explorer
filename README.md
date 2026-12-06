@@ -157,6 +157,12 @@ per token.
   fewer tokens and the calls took 25% less time, and the summaries were as
   detailed, with the names and numbers checked in them correct. The map, the overview, pull request explanations and answers keep
   thinking on.
+- A whole analysis, measured on RW290/VoiceStudio (4,706 files) on Dec 6,
+  2026 with four calls at a time: 1,297 seconds and about $0.75 in 364 model
+  calls, with the map ready after 75 seconds and no reply cut off. Before
+  tests, fixtures and docs were skipped and thinking was turned off for
+  summaries, the same repository took 4,217 seconds and about $2.29 in 1,067
+  calls. Analysing it again unchanged took 35 seconds and 2 calls.
 - At most `LLM_CONCURRENCY` calls are in flight at once, process-wide.
 - Rate-limited, overloaded and dropped calls are retried, waiting at least
   the `retry-after` the API gives. A rejected key, an unknown model and an
