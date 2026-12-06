@@ -146,8 +146,17 @@ per token.
 - Each call streams its response, with a stall timeout on the connection and
   a deadline on the whole call.
 - Each call sets `max_tokens`, sized by the caller to the answer it expects.
+  It counts thinking and answer together, and a call that reaches it is cut
+  off, so it is set well above what an answer was measured to need.
 - Thinking is adaptive. Callers choose a reasoning effort, sent as
   `output_config.effort`; every caller uses `low`.
+- File summaries turn thinking off (`thinking: {"type": "disabled"}`).
+  Measured on seven batches from RW290/VoiceStudio on Dec 6, 2026: with
+  thinking on, three of the seven hit `max_tokens` and lost a file's summary,
+  which then cost a second call; with it off, none did, the model wrote 28%
+  fewer tokens and the calls took 25% less time, and the summaries were as
+  detailed, with the names and numbers checked in them correct. The map, the overview, pull request explanations and answers keep
+  thinking on.
 - At most `LLM_CONCURRENCY` calls are in flight at once, process-wide.
 - Rate-limited, overloaded and dropped calls are retried, waiting at least
   the `retry-after` the API gives. A rejected key, an unknown model and an

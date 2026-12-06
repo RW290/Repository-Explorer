@@ -32,7 +32,7 @@ from pathlib import Path
 
 from app.audience import AUDIENCE_FRAMING
 from app.imports import resolver_for
-from app.llm import call_llm, call_with_retry, split_to_fit
+from app.llm import THINKING_OFF, call_llm, call_with_retry, split_to_fit
 from app.parser import ParsedNode
 from app.priority import is_low_priority, skip_reason
 
@@ -258,16 +258,15 @@ class SummaryQueue:
 
 def summarize_batch(tier: str, batch: list[Entry]) -> dict[str, str]:
     prompt = _summary_prompt(batch, tier)
-    # ~350 tokens covers a paragraph, ~110 a sentence or two; doubled for
-    # slack. A fuse against runaway generation, not a length target.
-    budget = 600 + len(batch) * (700 if tier == "source" else 220)
+    # Measured: a paragraph runs about 600 tokens and a brief summary about 170. A fuse, not a length target.
+    budget = 600 + len(batch) * (1000 if tier == "source" else 320)
     result: dict[str, str] = {}
     # A malformed reply must not blank the whole batch: keep whatever
     # parsed, and ask once more for only the files still missing.
     remaining = batch
     for _ in range(2):
         ask = prompt if remaining is batch else _summary_prompt(remaining, tier)
-        parsed = _parse_summaries(call_with_retry(lambda: call_llm(ask, think="low", max_tokens=budget)))
+        parsed = _parse_summaries(call_with_retry(lambda: call_llm(ask, think=THINKING_OFF, max_tokens=budget)))
         if parsed:
             result.update(parsed)
         remaining = [entry for entry in batch if entry[0] not in result]

@@ -61,9 +61,11 @@ _slots = threading.BoundedSemaphore(LLM_CONCURRENCY)
 
 # Callers name a reasoning effort; these are the levels the API accepts in
 # `output_config.effort`. Thinking itself is adaptive and on by default, so
-# effort is the one control over how much of it happens. A caller that names
-# none gets the model's own default.
+# effort is the control over how much of it happens. A caller that names
+# none gets the model's own default. "off" turns thinking off altogether, at
+# low effort: for writing that needs no working out, such as a file summary.
 _EFFORT_LEVELS = {"low", "medium", "high", "xhigh", "max"}
+THINKING_OFF = "off"
 
 # Haiku 5.5 bills a request whose prompt is over 100,000 tokens at five times
 # the normal rate, for input and output alike. No request may cross that, so
@@ -214,7 +216,10 @@ def call_llm(
             "bug in how the request was batched, not something you did."
         )
     request: dict = {"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]}
-    if think in _EFFORT_LEVELS:
+    if think == THINKING_OFF:
+        request["thinking"] = {"type": "disabled"}
+        request["output_config"] = {"effort": "low"}
+    elif think in _EFFORT_LEVELS:
         request["output_config"] = {"effort": think}
     meter = _meter.get()
     # Resolved before the call is counted: with no key configured nothing is

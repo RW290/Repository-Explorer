@@ -3,12 +3,16 @@
 Run from backend/:  python -m unittest discover -s tests -v
 """
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from app import summaries
+from app.llm import THINKING_OFF
 from app.parser import ParsedNode
-from app.summaries import SKIPPED_SUMMARIES, SUMMARY_TIERS, SummaryQueue, entry_key, read_entries
+from app.summaries import SKIPPED_SUMMARIES, SUMMARY_TIERS, SummaryQueue, entry_key, read_entries, summarize_batch
 
 BODY = "value = compute_something_useful(1, 2, 3)\n" * 3
 
@@ -172,6 +176,25 @@ class EntryKeyTests(unittest.TestCase):
             (root / "app.py").write_text("x" * shown + "a new and longer tail")
             _, after = read_entries(root, node)
         self.assertEqual(entry_key(*before["app.py"]), entry_key(*after["app.py"]))
+
+
+class SummarizeBatchTests(unittest.TestCase):
+    def ask(self, tier: str, count: int) -> dict:
+        batch = [(f"src/file{i}.py", BODY, []) for i in range(count)]
+        answer = json.dumps([{"path": path, "summary": "What it does."} for path, _, _ in batch])
+        with mock.patch.object(summaries, "call_llm", return_value=answer) as call:
+            result = summarize_batch(tier, batch)
+        self.assertEqual(set(result.values()), {"What it does."})
+        self.assertEqual(call.call_count, 1)
+        return call.call_args.kwargs
+
+    def test_summaries_are_written_without_thinking(self) -> None:
+        self.assertEqual(self.ask("source", 5)["think"], THINKING_OFF)
+        self.assertEqual(self.ask("brief", 5)["think"], THINKING_OFF)
+
+    def test_the_token_limit_leaves_room_above_what_a_batch_was_measured_to_need(self) -> None:
+        self.assertGreaterEqual(self.ask("source", 5)["max_tokens"], 5 * 650 * 1.4)
+        self.assertGreaterEqual(self.ask("brief", 15)["max_tokens"], 15 * 205 * 1.4)
 
 
 if __name__ == "__main__":
