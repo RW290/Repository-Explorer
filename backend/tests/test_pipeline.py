@@ -23,7 +23,7 @@ from app.errors import GitHubAccessError, LLMBillingError
 from app.miner import RawPR
 from app.parser import ParsedNode
 from app.progress import Reporter
-from app.summaries import SummaryQueue
+from app.summaries import SKIPPED_SUMMARIES, SUMMARY_UNAVAILABLE, SummaryQueue
 
 REPO = "https://github.com/octo/demo"
 BODY = "value = compute_something_useful(1, 2, 3)\n" * 3
@@ -310,6 +310,105 @@ class ResumeTests(PipelineCase):
         graph = pipeline.run_pipeline(REPO, force_refresh=True)
         self.assertEqual(sorted(name for batch in self.batches for name in batch), FILES)
         self.assertEqual(graph["overview"], "A demo project.")
+
+
+class MemoryTests(PipelineCase):
+    def asked(self) -> list[str]:
+        return sorted(name for batch in self.batches for name in batch)
+
+    def test_tests_fixtures_and_docs_are_shown_but_never_sent_to_the_model(self) -> None:
+        extra = {"tests/test_f00.py": "test", "docs/guide.md": "docs", "fixtures/users.json": "fixture"}
+        for path in extra:
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(BODY)
+        everything = nodes_for(FILES + list(extra))
+        with mock.patch.object(pipeline, "parse_structure", lambda url, workdir, reporter=None: (self.repo, everything)):
+            graph = pipeline.run_pipeline(REPO)
+        self.assertEqual(self.asked(), FILES)
+        summaries = {n["id"]: n["summary"] for n in graph["nodes"]}
+        for path, reason in extra.items():
+            self.assertEqual(summaries[path], SKIPPED_SUMMARIES[reason])
+        self.assertTrue(graph["complete"])
+
+    def test_a_second_analysis_asks_only_about_the_file_that_changed(self) -> None:
+        first = pipeline.run_pipeline(REPO)
+        self.batches.clear()
+        (self.repo / FILES[5]).write_text(BODY + "added = True\n")
+        second = pipeline.run_pipeline(REPO, force_refresh=True)
+        self.assertEqual(self.asked(), [FILES[5]])
+        self.assertEqual(self.summarized(second), set(FILES))
+        self.assertEqual(second["nodes"], first["nodes"])
+        self.assertTrue(second["complete"])
+
+    def test_a_second_analysis_of_an_unchanged_repository_asks_about_no_file(self) -> None:
+        pipeline.run_pipeline(REPO)
+        self.batches.clear()
+        graph = pipeline.run_pipeline(REPO, force_refresh=True)
+        self.assertEqual(self.batches, [])
+        self.assertEqual(self.summarized(graph), set(FILES))
+        self.assertEqual(len(self.map_inputs), 2)
+        self.assertEqual(self.summarized(self.map_inputs[1]), set(FILES))
+
+    def test_a_run_that_stops_early_keeps_the_summaries_it_paid_for(self) -> None:
+        self.fail_background = True
+        pipeline.run_pipeline(REPO)
+        done = self.asked()
+        self.assertTrue(0 < len(done) < len(FILES))
+        self.fail_background = False
+        self.batches.clear()
+        graph = pipeline.run_pipeline(REPO, force_refresh=True)
+        self.assertEqual(self.asked(), sorted(set(FILES) - set(done)))
+        self.assertEqual(self.summarized(graph), set(FILES))
+
+    def test_a_run_that_fails_before_the_core_still_keeps_what_was_summarized(self) -> None:
+        stand_in = pipeline.summarize_batch
+
+        def fail_second(tier, batch):
+            if self.batches:
+                raise LLMBillingError("The model account is out of credit.")
+            return stand_in(tier, batch)
+
+        for path in FILES:
+            (self.repo / path).write_text(BODY * 40)
+        with mock.patch.object(pipeline, "summarize_batch", fail_second), mock.patch.object(pipeline, "LLM_CONCURRENCY", 1):
+            with self.assertRaises(LLMBillingError):
+                pipeline.run_pipeline(REPO)
+        self.assertFalse(self.cache_file.exists())
+        done = self.asked()
+        self.assertTrue(0 < len(done) < len(self.core()))
+        self.batches.clear()
+        self.core_written.set()
+        pipeline.run_pipeline(REPO)
+        self.assertEqual(self.asked(), sorted(set(FILES) - set(done)))
+
+    def test_a_summary_the_model_failed_to_give_is_asked_for_again(self) -> None:
+        stand_in = pipeline.summarize_batch
+
+        def lose_one(tier, batch):
+            result = stand_in(tier, batch)
+            if FILES[3] in result:
+                result[FILES[3]] = SUMMARY_UNAVAILABLE
+            return result
+
+        with mock.patch.object(pipeline, "summarize_batch", lose_one):
+            pipeline.run_pipeline(REPO)
+        self.batches.clear()
+        pipeline.run_pipeline(REPO, force_refresh=True)
+        self.assertEqual(self.asked(), [FILES[3]])
+
+    def test_a_damaged_memory_file_is_ignored(self) -> None:
+        self.cache.mkdir()
+        pipeline.memo_path_for("octo", "demo").write_text("{not json")
+        pipeline.run_pipeline(REPO)
+        self.assertEqual(self.asked(), FILES)
+
+    def test_a_file_that_was_deleted_is_dropped_from_the_memory(self) -> None:
+        pipeline.run_pipeline(REPO)
+        kept = FILES[:-1]
+        with mock.patch.object(pipeline, "parse_structure", lambda url, workdir, reporter=None: (self.repo, nodes_for(kept))):
+            pipeline.run_pipeline(REPO, force_refresh=True)
+        memory = json.loads(pipeline.memo_path_for("octo", "demo").read_text())
+        self.assertEqual(sorted(memory), kept)
 
 
 class FakeJob:

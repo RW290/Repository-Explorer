@@ -17,6 +17,12 @@ again about once a minute while the background phase runs, and a last time
 when everything is done. A run that stops part way (a restart, a model
 error) leaves that partial cache behind, and the next open resumes it.
 
+Summaries are also remembered per file, next to the cache, under a hash of
+the prompt that produced them. A later analysis of the same repository, a
+forced refresh included, reuses every summary whose file has not changed and
+asks the model only about the rest. That memory is saved as a run goes, so a
+run that fails keeps what it already paid for.
+
 Every run that reaches the model logs one line when it ends, successful or
 not: the repo, the tokens it sent and received, and what that cost.
 """
@@ -38,9 +44,9 @@ from app.llm import DEFAULT_MODEL, LLM_CONCURRENCY, UsageMeter, carry_context, t
 from app.merge import merge
 from app.miner import run_miner
 from app.parser import ParsedNode, clone_repo, discover_files, folder_summary_lines, generate_overview, parse_structure
-from app.priority import entry_points, pick_core, rank, score_files
+from app.priority import entry_points, pick_core, rank, score_files, skip_reason
 from app.progress import Reporter
-from app.summaries import SummaryQueue, read_entries, summarize_batch
+from app.summaries import SUMMARY_UNAVAILABLE, SummaryQueue, entry_key, read_entries, summarize_batch
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache"
 CHECKPOINT_SECONDS = 60
@@ -80,11 +86,34 @@ def is_complete(graph: dict) -> bool:
     return bool(graph.get("complete", True))
 
 
-def _write_cache(cache_path: Path, graph: dict) -> None:
+def _write_json(path: Path, data: dict) -> None:
     CACHE_DIR.mkdir(exist_ok=True)
-    unfinished = cache_path.with_name(cache_path.name + ".tmp")
-    unfinished.write_text(json.dumps(graph, indent=2))
-    unfinished.replace(cache_path)
+    unfinished = path.with_name(path.name + ".tmp")
+    unfinished.write_text(json.dumps(data, indent=2))
+    unfinished.replace(path)
+
+
+def _write_cache(cache_path: Path, graph: dict) -> None:
+    _write_json(cache_path, graph)
+
+
+def memo_path_for(owner: str, name: str) -> Path:
+    return CACHE_DIR / f"{owner}__{name}.summaries.json"
+
+
+def _load_memo(path: Path) -> dict[str, dict]:
+    """Remembered summaries: file path -> {"key": prompt hash, "summary": text}."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        file: {"key": item["key"], "summary": item["summary"]}
+        for file, item in data.items()
+        if isinstance(item, dict) and isinstance(item.get("key"), str) and isinstance(item.get("summary"), str)
+    }
 
 
 def ensure_architecture(owner: str, name: str, force: bool = False) -> dict | None:
@@ -196,7 +225,11 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
         "complete": False,
         "core_ready": False,
         "written_at": 0.0,
+        "memo_written_at": time.monotonic(),
     }
+    memo_path = memo_path_for(owner, name)
+    memo = _load_memo(memo_path)
+    keys: dict[str, str] = {}
     # A resumed run that had finished PR mining keeps those annotations as
     # they were cached, instead of paying to mine the same PRs again.
     kept = previous if state["history_complete"] else None
@@ -229,9 +262,11 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
             reporter.publish(snapshot())
 
         def checkpoint(force: bool = False) -> None:
-            if not state["core_ready"]:
-                return
-            if force or time.monotonic() - state["written_at"] >= CHECKPOINT_SECONDS:
+            now = time.monotonic()
+            if force or now - state["memo_written_at"] >= CHECKPOINT_SECONDS:
+                _write_json(memo_path, memo)
+                state["memo_written_at"] = now
+            if state["core_ready"] and (force or now - state["written_at"] >= CHECKPOINT_SECONDS):
                 _write_cache(cache_path, snapshot())
                 state["written_at"] = time.monotonic()
 
@@ -248,6 +283,10 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
                 while (job := queue.next_batch()) is not None:
                     tier, batch = job
                     result = summarize_batch(tier, batch)
+                    with lock:
+                        for path, summary in result.items():
+                            if summary != SUMMARY_UNAVAILABLE:
+                                memo[path] = {"key": keys[path], "summary": summary}
                     apply_summaries(result)
                     with lock:
                         counts["core"] += len(core & result.keys())
@@ -290,6 +329,10 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
                 reporter.finish("imports", "kept from the earlier run")
 
             templated, entries = read_entries(repo_root, [n for n in file_nodes if not n.summary])
+            keys.update({path: entry_key(tier, entry) for path, (tier, entry) in entries.items()})
+            remembered = {path: memo[path]["summary"] for path in entries if memo.get(path, {}).get("key") == keys[path]}
+            for path in remembered:
+                del entries[path]
             scores = score_files(file_nodes, entry_points(repo_root, set(by_id)))
             ranked = [path for path in rank(scores) if path in entries]
             if previous is None:
@@ -297,7 +340,14 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
             ordered = [path for path in ranked if path in core] + [path for path in ranked if path not in core]
             if templated:
                 apply_summaries(templated)
-                reporter.event(f"{len(templated)} boilerplate/empty files summarized without the model")
+                skipped = sum(1 for path in templated if skip_reason(path) is not None)
+                if skipped:
+                    reporter.event(f"{skipped} test, fixture and docs files are shown but not summarized")
+                if len(templated) > skipped:
+                    reporter.event(f"{len(templated) - skipped} boilerplate/empty files summarized without the model")
+            if remembered:
+                apply_summaries(remembered)
+                reporter.event(f"{len(remembered)} unchanged files kept their summaries from the last analysis")
 
             if previous is None:
                 reporter.start("core", total=len(core))
@@ -370,6 +420,7 @@ def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: 
                 reporter.event(f"background work stopped early ({reason}); open the repository again to resume", kind="error")
         finally:
             pool.shutdown(wait=True)
+            _write_json(memo_path, {path: item for path, item in memo.items() if path in by_id})
 
     graph = snapshot()
     reporter.publish(graph)
