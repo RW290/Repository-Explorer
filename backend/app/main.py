@@ -42,10 +42,10 @@ from app.explain import (
     explain_project,
     explain_selection,
 )
-from app.jobs import get_job, start_job
+from app.jobs import active_job, get_job, start_job
 from app.llm import track_usage
 from app.models import Architecture, ArchitectureRationale, FileRationale, Graph, LineRationale, ProjectRationale, SymbolExplainer
-from app.pipeline import edges_are_stale, ensure_architecture, load_cached, parse_repo_url, run_pipeline
+from app.pipeline import edges_are_stale, ensure_architecture, is_complete, load_cached, parse_repo_url, run_pipeline
 from app.symbols import explain_symbols, extract_symbols
 
 # Generous cap on what gets sent to the browser for one file — this is about
@@ -83,6 +83,10 @@ class AnalysisStatus(BaseModel):
     job_id: str | None = None
     status: str
     stage: str = ""
+    # "core" while the most important files are being summarized,
+    # "core_ready" once they and the architecture map are in the graph and
+    # the remaining files are filling in behind, "done" at the end.
+    phase: str = ""
     # While status is "running" this is the *partial* graph — structure first,
     # summaries filling in — and `partial` says so. Omitted from a poll when
     # the client already has the current version (see `have` below).
@@ -91,6 +95,15 @@ class AnalysisStatus(BaseModel):
     # Stage tracker, event feed and the partial graph's version.
     progress: dict | None = None
     error: str | None = None
+
+
+class PrioritizeRequest(BaseModel):
+    path: str
+
+
+class PrioritizeResponse(BaseModel):
+    # True when the file was still waiting and is now next in line.
+    queued: bool
 
 
 class FileContentResponse(BaseModel):
@@ -195,6 +208,10 @@ def start_analysis(payload: AnalyzeRequest) -> AnalysisStatus:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    running = active_job(payload.repo_url)
+    if running is not None:
+        return AnalysisStatus(job_id=running.id, status=running.status, stage=running.stage)
+
     if not payload.force_refresh:
         cached = load_cached(payload.repo_url)
         if cached is not None and edges_are_stale(cached):
@@ -203,12 +220,18 @@ def start_analysis(payload: AnalyzeRequest) -> AnalysisStatus:
             # rather than serving a graph that's missing arrows it could have.
             job = start_job(payload.repo_url, refresh_edges_only=True)
             return AnalysisStatus(job_id=job.id, status=job.status, stage="updating dependency edges")
+        if cached is not None and not is_complete(cached):
+            # An earlier run stopped part way (a restart, a model error). The
+            # job opens on what was cached and summarizes the files still
+            # missing. It finishes an analysis that was already counted.
+            job = start_job(payload.repo_url)
+            return AnalysisStatus(job_id=job.id, status=job.status, stage=job.stage)
         if cached is not None:
             return AnalysisStatus(status="done", graph=Graph.model_validate(cached))
 
     # From here the full pipeline runs, with model calls: a repo with no
-    # cached graph, or a forced refresh. The two returns above cost nothing
-    # and are not counted.
+    # cached graph, or a forced refresh. The returns above start no new
+    # analysis and are not counted.
     _reserve(limits.ANALYSIS)
     job = start_job(payload.repo_url, force_refresh=payload.force_refresh, counted=True)
     return AnalysisStatus(job_id=job.id, status=job.status, stage=job.stage)
@@ -222,18 +245,35 @@ def get_analysis(job_id: str, have: int = Query(default=0)) -> AnalysisStatus:
     progress = job.reporter.snapshot()
     if job.result is not None:
         return AnalysisStatus(
-            job_id=job.id, status=job.status, stage=job.stage, graph=Graph.model_validate(job.result), progress=progress, error=job.error
+            job_id=job.id,
+            status=job.status,
+            stage=job.stage,
+            phase=progress["phase"],
+            graph=Graph.model_validate(job.result),
+            progress=progress,
+            error=job.error,
         )
     partial = job.reporter.partial() if progress["partial_version"] != have else None
     return AnalysisStatus(
         job_id=job.id,
         status=job.status,
         stage=job.stage,
+        phase=progress["phase"],
         graph=Graph.model_validate(partial) if partial is not None else None,
         partial=partial is not None,
         progress=progress,
         error=job.error,
     )
+
+
+@app.post("/api/analyze/{job_id}/prioritize", response_model=PrioritizeResponse)
+def prioritize_file(job_id: str, payload: PrioritizeRequest) -> PrioritizeResponse:
+    """The reader opened a file that has no summary yet: summarize it next."""
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="No job with that id")
+    queue = job.reporter.queue
+    return PrioritizeResponse(queued=queue.prioritize(payload.path) if queue is not None else False)
 
 
 @app.get("/api/repos/{owner}/{name}/file", response_model=FileContentResponse)
