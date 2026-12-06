@@ -30,11 +30,16 @@ from collections import deque
 STAGES: list[tuple[str, str]] = [
     ("clone", "Clone repository"),
     ("imports", "Resolve imports"),
-    ("summaries", "Summarize files"),
-    ("history", "Mine pull requests"),
     ("overview", "Write project overview"),
+    ("core", "Core files"),
     ("map", "Map architecture"),
+    ("background", "Background files"),
+    ("history", "Mine pull requests"),
 ]
+
+# "core" until the most important files are summarized and the architecture
+# map is built, then "core_ready" while the rest fills in, then "done".
+PHASES = ("core", "core_ready", "done")
 
 
 class Reporter:
@@ -49,6 +54,10 @@ class Reporter:
         self._partial: dict | None = None
         self._partial_version = 0
         self.text = ""
+        self.phase = PHASES[0]
+        # The run's SummaryQueue, set by whoever starts it. It is how a poller
+        # asks for one file to be summarized next.
+        self.queue = None
 
     # -- stages ------------------------------------------------------------
 
@@ -82,6 +91,10 @@ class Reporter:
     def note(self, text: str) -> None:
         with self._lock:
             self.text = text
+
+    def set_phase(self, phase: str) -> None:
+        with self._lock:
+            self.phase = phase
 
     def event(self, text: str, kind: str = "info") -> None:
         with self._lock:
@@ -124,4 +137,5 @@ class Reporter:
                 "stages": stages,
                 "events": list(self._events),
                 "partial_version": self._partial_version,
+                "phase": self.phase,
             }

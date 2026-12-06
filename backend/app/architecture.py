@@ -99,7 +99,9 @@ def _describe_graph(nodes: list[dict]) -> str:
     lines.append("Files (path — role; imports):")
     budget = MAX_LISTING_CHARS - sum(len(line) + 1 for line in lines)
     omitted = 0
-    for n in sorted(files, key=weight, reverse=True):
+    # Files that already have a summary come first: the map can be built
+    # while most of a large repository is still waiting for one.
+    for n in sorted(files, key=lambda n: (bool(n.get("summary")), weight(n)), reverse=True):
         snippet = (n.get("summary") or "").replace("\n", " ")[:SUMMARY_SNIPPET_CHARS]
         deps = n.get("dependencies", [])
         deps_text = f"; imports {', '.join(deps[:6])}" if deps else ""

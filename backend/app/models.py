@@ -90,6 +90,9 @@ class Graph(BaseModel):
     # imports.RESOLVER_VERSION). A cached graph without the field counts as
     # version 1 (Python-only edges) and gets its edges refreshed on open.
     resolver_version: int = 1
+    # False while some files still have no summary: the cache was written
+    # part way, and opening the repository again picks the work back up.
+    complete: bool = True
 
 
 class LineRationale(BaseModel):

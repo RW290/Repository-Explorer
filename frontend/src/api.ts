@@ -60,6 +60,16 @@ export async function pollAnalysis(jobId: string, have = 0): Promise<AnalysisSta
   return asJson(await fetch(`${API_BASE}/api/analyze/${jobId}?have=${have}`));
 }
 
+// Ask a running analysis to summarize this file next. Best-effort: the file
+// gets its summary either way, only later.
+export async function prioritizeFile(jobId: string, path: string): Promise<void> {
+  await fetch(`${API_BASE}/api/analyze/${jobId}/prioritize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  }).catch(() => undefined);
+}
+
 export function parseRepoUrl(repoUrl: string | null): { owner: string; name: string } | null {
   if (!repoUrl) return null;
   const match = repoUrl.trim().match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?\/?$/);

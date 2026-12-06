@@ -75,6 +75,9 @@ export interface Graph {
   // Generation of the backend's import resolver that produced the edges.
   // Informational: the backend refreshes stale edges itself on open.
   resolver_version?: number;
+  // False when some files still have no summary: the analysis is running in
+  // the background, or it stopped part way and resumes on the next open.
+  complete?: boolean;
 }
 
 export interface LineRationale {
@@ -151,6 +154,9 @@ export interface AnalysisProgress {
   // Version of the partial graph; sent back as `have` so the graph is only
   // re-downloaded when it changed.
   partial_version: number;
+  // "core" until the most important files are summarized and the map is
+  // built, then "core_ready" while the remaining files fill in.
+  phase?: "core" | "core_ready" | "done";
 }
 
 export interface AnalysisStatus {

@@ -38,6 +38,7 @@ interface View {
 }
 
 const FIT_PADDING = 36;
+const BOTTOM_BAR_GAP = 10;
 const MAX_FIT_SCALE = 1.3;
 const MAX_SCALE = 4;
 const MIN_SCALE_OF_FIT = 0.35;
@@ -236,6 +237,15 @@ function markTypeLines(node: SVGGElement) {
   });
 }
 
+// The toolbar and legend lie over the bottom of the map, so the fit stops
+// above them. Stacked on a narrow map they take about twice the height.
+function bottomInset(container: HTMLElement): number {
+  const bars = Array.from(container.querySelectorAll(".arch__toolbar, .arch__legend"));
+  if (bars.length === 0) return FIT_PADDING;
+  const highest = Math.min(...bars.map((bar) => bar.getBoundingClientRect().top));
+  return Math.max(FIT_PADDING, container.getBoundingClientRect().bottom - highest + BOTTOM_BAR_GAP);
+}
+
 export function ArchitectureView({
   architecture,
   nodes,
@@ -246,7 +256,13 @@ export function ArchitectureView({
   onSelectGroup,
 }: Props) {
   const [allImports, setAllImports] = useState(false);
-  const model = useMemo(() => buildModel(architecture, nodes, allImports), [architecture, nodes, allImports]);
+  const built = useMemo(() => buildModel(architecture, nodes, allImports), [architecture, nodes, allImports]);
+  // While an analysis is still filling in, `nodes` is replaced on every poll.
+  // The map is redrawn only when what it shows has changed, not on each one:
+  // a redraw takes longer than the gap between two polls.
+  const signature = useMemo(() => JSON.stringify(built), [built]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const model = useMemo(() => built, [signature]);
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -292,9 +308,10 @@ export function ArchitectureView({
       if (!container || !w || !h) return;
       const cw = container.clientWidth;
       const ch = container.clientHeight;
-      const scale = Math.min((cw - FIT_PADDING * 2) / w, (ch - FIT_PADDING * 2) / h, MAX_FIT_SCALE);
+      const room = ch - FIT_PADDING - bottomInset(container);
+      const scale = Math.min((cw - FIT_PADDING * 2) / w, room / h, MAX_FIT_SCALE);
       fitScale.current = scale;
-      view.current = { x: (cw - w * scale) / 2, y: (ch - h * scale) / 2, scale };
+      view.current = { x: (cw - w * scale) / 2, y: FIT_PADDING + (room - h * scale) / 2, scale };
       untouched.current = true;
       apply(animate);
     },
@@ -379,7 +396,7 @@ export function ArchitectureView({
           const bounds = contentBounds(probe) ?? { x: vb.x, y: vb.y, w: vb.width, h: vb.height };
           const scale = Math.min(
             (container.clientWidth - FIT_PADDING * 2) / (bounds.w + pad * 2),
-            (container.clientHeight - FIT_PADDING * 2) / (bounds.h + pad * 2),
+            (container.clientHeight - FIT_PADDING - bottomInset(container)) / (bounds.h + pad * 2),
           );
           if (!best || scale > best.scale) best = { direction, svg, bounds, scale };
         }
