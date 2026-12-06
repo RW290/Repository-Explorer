@@ -19,6 +19,9 @@ from merged pull requests.
 - Prioritized analysis: the most important files are summarized first and the
   architecture map is built from them, so a large repository is usable in a
   minute or two while the rest is summarized in the background
+- Tests, fixtures and docs are shown but not summarized, and a file that has
+  not changed since the last analysis keeps its summary instead of being
+  summarized again
 
 ## Repository layout
 
@@ -47,8 +50,8 @@ replit.md         Replit workspace setup
 | `github_client.py` | GitHub REST/GraphQL access and cloning |
 | `imports.py` | Static import resolution across languages |
 | `parser.py` | Cloning, file discovery, graph nodes and the project overview |
-| `priority.py` | Scores files by importance and picks the core set |
-| `summaries.py` | File summaries, and the queue that workers pull batches from |
+| `priority.py` | Scores files by importance, picks the core set, and names the files that are never summarized |
+| `summaries.py` | File summaries, how long each one is, the hash that remembers one, and the queue that workers pull batches from |
 | `miner.py` | Pull request fetching and rationale extraction |
 | `merge.py` | Attaches PR annotations to file nodes |
 | `architecture.py` | Architecture map generation and validation |
@@ -63,7 +66,7 @@ replit.md         Replit workspace setup
 ### Analysis pipeline
 
 ```
-clone → resolve imports → score files
+clone → resolve imports → score files → reuse remembered summaries
   phase 1 (core):       ┬ summarize the core files ┐
                         └ write overview           ┴→ map architecture → cache (complete: false)
   phase 2 (background): ┬ summarize the other files, in score order ┐
@@ -74,9 +77,27 @@ clone → resolve imports → score files
 that imports it, 1 for each file it imports, 6 for an entry-point name
 (`main`, `app`, `index`, `server`, `cli`, `__main__`, `routes`), 10 if a
 README, `package.json` or `pyproject.toml` points at it, 4 for being source
-code, and 2 for sitting in a main folder such as `src` or `backend`. Tests,
-fixtures, examples, docs, generated code, migrations and vendored files lose
-1000 points, which puts them at the end of the list.
+code, and 2 for sitting in a main folder such as `src` or `backend`.
+Examples, generated code, migrations and vendored files lose 1000 points,
+which puts them at the end of the list.
+
+**What is never summarized.** Tests, test fixtures and docs pages are shown
+in the tree and can be opened, but they are never sent to the model. Each
+carries a fixed one-line label instead. The rule goes by path
+(`skip_reason` in `priority.py`): a folder named `test`, `tests`,
+`__tests__`, `spec`, `specs` or `e2e`, or a file name like `test_x.py`,
+`x_test.go`, `x.test.ts`, `x.spec.ts` or `conftest.py`; a folder named
+`fixtures`, `mocks`, `__mocks__`, `snapshots`, `__snapshots__` or `testdata`,
+or a `.snap` file; a folder named `docs` or `doc`. They are also left out of
+the file listing the architecture map is built from. In a large repository
+this is the biggest saving: tests are 2,166 of RW290/VoiceStudio's 4,706
+files.
+
+**How much is written.** A source file gets a one-paragraph summary. A file
+that is not source code (configuration, data, a README), a source file of at
+most 1,200 characters, and anything in the low-priority list above gets one
+or two sentences. A license, a `.gitignore` or an empty file gets a fixed
+line with no model call.
 
 **The core set.** The highest-scoring files, capped at `CORE_MAX_FILES` (40)
 or `CORE_MAX_SHARE` (25%) of the repository, whichever is smaller, and never
@@ -103,6 +124,16 @@ being analyzed joins the running job instead of starting another.
 If background work fails after the core is ready, the job still ends with
 the graph it has, the cache stays `complete: false`, and the next open picks
 up where it stopped. The usage line is logged once, when the whole run ends.
+
+**Remembering.** Each summary is also kept in
+`backend/.cache/<owner>__<name>.summaries.json`, under a hash of the exact
+prompt the file would be sent in on its own (its path, tier, imports and the
+part of its text the model is shown). A later analysis of the same
+repository, a forced refresh included, reuses every summary whose hash still
+matches and sends only the other files to the model. The file is written
+about once a minute and when a run ends, successful or not, so a run that
+fails keeps what it already paid for. A summary the model failed to give is
+not remembered and is asked for again.
 
 Graphs are cached in `backend/.cache/` (gitignored).
 
@@ -230,7 +261,7 @@ One `Graph` per repository (`backend/app/models.py`, mirrored in
 | `GET /health` | Liveness check |
 | `GET /api/graph` | Fixture demo graph |
 | `GET /api/graph?repo_url=…` | Synchronous analysis; counts against the analysis cap when the repository is not cached |
-| `POST /api/analyze` `{repo_url, force_refresh?}` | Returns a cached graph, joins a running job, resumes a partly analyzed repository, or starts a job; `429` at the daily analysis cap |
+| `POST /api/analyze` `{repo_url, force_refresh?}` | Returns a cached graph, joins a running job, resumes a partly analyzed repository, or starts a job; `force_refresh` clones and analyzes again, reusing the summaries of unchanged files; `429` at the daily analysis cap |
 | `GET /api/analyze/{job_id}?have=N` | Job status, `phase` (`core`, `core_ready`, `done`), progress and (partial) graph |
 | `POST /api/analyze/{job_id}/prioritize` `{path}` | Summarize this file next |
 | `POST /api/repos/{owner}/{name}/architecture` | Build the map for a cached graph |
@@ -301,6 +332,11 @@ daily caps are what bound its cost.
 - The folder view is two levels deep.
 - The architecture map is built from the core files' summaries and is not
   rebuilt when the background phase ends.
+- Tests, fixtures and docs have no summaries, and the rule goes by folder and
+  file name only. Real source code in a folder named `docs` or `test` is
+  skipped too.
+- Remembered summaries live in `backend/.cache/`, so on the hosted
+  deployment they are lost on a cold start like the graphs are (below).
 - Public GitHub repositories only.
 - The daily caps do not hold across cold starts or instances on the hosted
   deployment. A published Replit app's filesystem is not persistent, and
