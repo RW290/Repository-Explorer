@@ -204,8 +204,8 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null, jobId
     // No floor above ~repo scale: a folder with many children legitimately needs more screen
     // room than one with few, and forcing a higher minimum just clips content off-screen
     // (card size and spacing both scale together, so shrinking here never causes overlap).
-    () => fitScale(siblingPositions, canvasW, viewportH, 0.5, 6),
-    [siblingPositions, canvasW, viewportH],
+    () => fitScale(siblingPositions, canvasW, folderArea.h, 0.5, 6),
+    [siblingPositions, canvasW, folderArea],
   );
   // Never zoom out below the folder view, but always guarantee the single selected card
   // fits the canvas — a flat multiplier on folderScale could compound past on-screen size
@@ -228,10 +228,16 @@ export function Viewer({ graph, onBack, theme, onToggleTheme, live = null, jobId
         : positions[selectedNodeId ?? ""]) ?? repoCenter;
   const scale = level === "repo" ? repoScale : level === "folder" ? folderScale : fileScale;
 
-  // At repo level the camera centers the grid in what the top bar and the
-  // docked overview leave free.
+  // The camera centers a grid in the space it has to itself: at repo level
+  // what the top bar and the docked overview leave free, and in a folder
+  // what the top bar and the detail panel leave free.
   const focusX = level === "repo" ? leftInset + repoArea.w / 2 : canvasW / 2;
-  const focusY = level === "repo" ? TOPBAR_HEIGHT + repoArea.h / 2 : viewportH / 2;
+  const focusY =
+    level === "repo"
+      ? TOPBAR_HEIGHT + repoArea.h / 2
+      : level === "folder"
+        ? TOPBAR_HEIGHT + folderArea.h / 2
+        : viewportH / 2;
   const tx = focusX - target.x * scale;
   const ty = focusY - target.y * scale;
 
