@@ -67,7 +67,9 @@ clone → resolve imports → score files → reuse remembered summaries
   questions. Both reset at midnight US Eastern time.
 - **Measured** on RW290/VoiceStudio (4,706 files) on Dec 6, 2026: a whole
   analysis took 1,297 seconds and about $0.75, with the map ready after 75
-  seconds. Analysing it again unchanged took 35 seconds.
+  seconds. Analysing it again unchanged took 35 seconds. Pull request mining
+  could not reach GitHub from the test machine, so it is not in these
+  numbers.
 
 The design notes (what each module and file does, how files are scored, what
 is remembered, the model settings and measurements, the daily caps, the
