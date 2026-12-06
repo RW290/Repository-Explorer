@@ -30,18 +30,18 @@ LOW_PRIORITY_PENALTY = 1000
 
 ENTRY_STEMS = {"main", "app", "index", "server", "cli", "__main__", "routes"}
 MAIN_FOLDERS = {"src", "app", "lib", "backend", "server", "api", "core", "pkg", "cmd", "internal", "frontend", "web", "client"}
-LOW_PRIORITY_FOLDERS = {
-    "test", "tests", "__tests__", "spec", "specs", "e2e", "testdata",
-    "fixtures", "fixture", "mocks", "__mocks__", "snapshots", "__snapshots__",
+TEST_FOLDERS = {"test", "tests", "__tests__", "spec", "specs", "e2e"}
+FIXTURE_FOLDERS = {"testdata", "fixtures", "fixture", "mocks", "__mocks__", "snapshots", "__snapshots__"}
+DOC_FOLDERS = {"docs", "doc"}
+LOW_PRIORITY_FOLDERS = TEST_FOLDERS | FIXTURE_FOLDERS | DOC_FOLDERS | {
     "examples", "example", "samples", "sample", "demo", "demos",
-    "docs", "doc",
     "generated", "__generated__", "gen",
     "migrations", "migration", "alembic",
     "vendor", "vendored", "third_party", "thirdparty",
 }
-LOW_PRIORITY_NAME = re.compile(
-    r"^test_|^conftest\.py$|_test\.|\.test\.|\.spec\.|\.stories\.|\.generated\.|_generated\.|_pb2\.|\.pb\.|\.d\.ts$|\.snap$"
-)
+TEST_NAME = re.compile(r"^test_|^conftest\.py$|_test\.|\.test\.|\.spec\.")
+FIXTURE_NAME = re.compile(r"\.snap$")
+LOW_PRIORITY_NAME = re.compile(r"\.stories\.|\.generated\.|_generated\.|_pb2\.|\.pb\.|\.d\.ts$")
 
 README_NAMES = {"readme.md", "readme.rst", "readme.txt", "readme"}
 MANIFEST_MAX_DEPTH = 3
@@ -50,9 +50,25 @@ MODULE_TOKEN = re.compile(r"\b([A-Za-z_][\w.]*):[A-Za-z_]\w*")
 SCRIPT_SUFFIXES = ("", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", "/index.js", "/index.ts", "/index.tsx")
 
 
+def skip_reason(path: str) -> str | None:
+    """Why a file is shown but never summarized ("test", "fixture" or "docs"), else None."""
+    parts = PurePosixPath(path).parts
+    folders = {part.lower() for part in parts[:-1]}
+    name = parts[-1].lower()
+    if folders & TEST_FOLDERS or TEST_NAME.search(name):
+        return "test"
+    if folders & FIXTURE_FOLDERS or FIXTURE_NAME.search(name):
+        return "fixture"
+    if folders & DOC_FOLDERS:
+        return "docs"
+    return None
+
+
 def is_low_priority(path: str) -> bool:
     parts = PurePosixPath(path).parts
     folders = {part.lower() for part in parts[:-1]}
+    if skip_reason(path) is not None:
+        return True
     return bool(folders & LOW_PRIORITY_FOLDERS) or bool(LOW_PRIORITY_NAME.search(parts[-1].lower()))
 
 

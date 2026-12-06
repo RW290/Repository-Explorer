@@ -6,9 +6,14 @@ write, not how much it reads. Every choice below is about writing less, in
 fewer calls, in the order that matters most:
 
 - Tiers. A source file earns a paragraph about its design. A README, a YAML
-  workflow or a test fixture earns a sentence or two. A LICENSE or an empty
-  `__init__.py` earns no LLM call at all — a template says all there is to
-  say. Most repos are majority non-source, so this is most of the saving.
+  workflow, a generated file or a source file of a few lines earns a sentence
+  or two. A LICENSE or an empty `__init__.py` earns no LLM call at all — a
+  template says all there is to say. Tests, test fixtures and docs pages get
+  a fixed line too: they are shown, never summarized (see priority.py). In a
+  large repository that is close to half the files.
+- Nothing is asked twice. A summary is remembered under a hash of the exact
+  prompt text that produced it, so a later analysis only pays for the files
+  whose text (or whose prompt) changed.
 - Size-budgeted batches rather than a fixed six files: many small files
   share a call, so per-call overhead (the framing, the model's warm-up
   reasoning) is paid fewer times.
@@ -17,6 +22,7 @@ fewer calls, in the order that matters most:
   while the run is going.
 """
 
+import hashlib
 import json
 import re
 import threading
@@ -26,8 +32,9 @@ from pathlib import Path
 
 from app.audience import AUDIENCE_FRAMING
 from app.imports import resolver_for
-from app.llm import call_llm, call_with_retry, split_to_fit
+from app.llm import THINKING_OFF, call_llm, call_with_retry, split_to_fit
 from app.parser import ParsedNode
+from app.priority import is_low_priority, skip_reason
 
 # One file waiting for a summary: (path, text, the files it imports).
 Entry = tuple[str, str, list[str]]
@@ -56,6 +63,11 @@ _BOILERPLATE_NAMES = {
     ".eslintignore": "Paths the ESLint linter should skip.",
 }
 _MIN_MEANINGFUL_CHARS = 40
+SKIPPED_SUMMARIES = {
+    "test": "Test file. Tests are shown but not summarized, to keep an analysis fast.",
+    "fixture": "Test fixture or mock data. Shown but not summarized.",
+    "docs": "Documentation page. Shown but not summarized; open the file to read it.",
+}
 SUMMARY_UNAVAILABLE = "Summary unavailable (the model's response for this file could not be parsed)."
 
 
@@ -67,7 +79,19 @@ def _templated_summary(path: str, text: str) -> str | None:
         if name == "__init__.py":
             return "Empty package marker: makes this directory importable as a Python package and nothing more."
         return "Effectively empty file (a placeholder or marker); there is no content to summarize."
-    return None
+    return SKIPPED_SUMMARIES.get(skip_reason(path))
+
+
+def _tier(path: str, text: str) -> str:
+    if resolver_for(path) is None or is_low_priority(path):
+        return "brief"
+    # A source file short enough to be read whole at the brief limit.
+    return "brief" if len(text) <= SUMMARY_TIERS["brief"][0] else "source"
+
+
+def entry_key(tier: str, entry: Entry) -> str:
+    """The hash of the prompt this file would be sent in on its own."""
+    return hashlib.sha256(_summary_prompt([entry], tier).encode("utf-8")).hexdigest()
 
 
 def _summary_prompt(batch: list[tuple[str, str, list[str]]], tier: str = "source") -> str:
@@ -81,8 +105,9 @@ def _summary_prompt(batch: list[tuple[str, str, list[str]]], tier: str = "source
     if tier == "brief":
         ask = (
             "For each file below, write a summary of its role in the project in ONE or TWO "
-            "sentences. These are supporting files (docs, configuration, data, tests, templates): "
-            "say what the file is for and anything about it a newcomer would not guess, and stop."
+            "sentences. These are supporting or very short files (configuration, data, templates, "
+            "examples, generated code, small modules): say what the file is for and anything about "
+            "it a newcomer would not guess, and stop."
         )
         guidance = ""
     else:
@@ -133,8 +158,9 @@ def _parse_summaries(raw: str) -> dict[str, str] | None:
 
 
 def read_entries(repo_root: Path, nodes: list[ParsedNode]) -> tuple[dict[str, str], dict[str, tuple[str, Entry]]]:
-    """Split files into those a template covers (path -> summary, no model
-    call) and those the model has to read (path -> (tier, entry))."""
+    """Split files into those a fixed line covers (path -> summary, no model
+    call: boilerplate, empty files, and the tests, fixtures and docs that are
+    never summarized) and those the model has to read (path -> (tier, entry))."""
     templated: dict[str, str] = {}
     entries: dict[str, tuple[str, Entry]] = {}
     for n in nodes:
@@ -146,7 +172,7 @@ def read_entries(repo_root: Path, nodes: list[ParsedNode]) -> tuple[dict[str, st
         if template is not None:
             templated[n.id] = template
             continue
-        tier = "source" if resolver_for(n.id) is not None else "brief"
+        tier = _tier(n.id, text)
         entries[n.id] = (tier, (n.id, text[: SUMMARY_TIERS[tier][0]], n.dependencies))
     return templated, entries
 
@@ -232,16 +258,15 @@ class SummaryQueue:
 
 def summarize_batch(tier: str, batch: list[Entry]) -> dict[str, str]:
     prompt = _summary_prompt(batch, tier)
-    # ~350 tokens covers a paragraph, ~110 a sentence or two; doubled for
-    # slack. A fuse against runaway generation, not a length target.
-    budget = 600 + len(batch) * (700 if tier == "source" else 220)
+    # Measured: a paragraph runs about 600 tokens and a brief summary about 170. A fuse, not a length target.
+    budget = 600 + len(batch) * (1000 if tier == "source" else 320)
     result: dict[str, str] = {}
     # A malformed reply must not blank the whole batch: keep whatever
     # parsed, and ask once more for only the files still missing.
     remaining = batch
     for _ in range(2):
         ask = prompt if remaining is batch else _summary_prompt(remaining, tier)
-        parsed = _parse_summaries(call_with_retry(lambda: call_llm(ask, think="low", max_tokens=budget)))
+        parsed = _parse_summaries(call_with_retry(lambda: call_llm(ask, think=THINKING_OFF, max_tokens=budget)))
         if parsed:
             result.update(parsed)
         remaining = [entry for entry in batch if entry[0] not in result]

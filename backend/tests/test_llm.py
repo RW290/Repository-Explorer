@@ -113,10 +113,16 @@ class RequestTests(ClientCase):
         self.assertEqual(client.requests[1]["output_config"], {"effort": "high"})
         self.assertNotIn("output_config", client.requests[2])
 
-    def test_sampling_and_thinking_parameters_are_never_sent(self) -> None:
+    def test_sampling_and_thinking_parameters_are_not_sent_unless_thinking_is_turned_off(self) -> None:
         client = self.use(message())
         llm.call_llm("hello", temperature=0.2, think="low")
         self.assertEqual(set(client.requests[0]), {"model", "max_tokens", "messages", "output_config"})
+
+    def test_think_off_turns_thinking_off_at_low_effort(self) -> None:
+        client = self.use(message())
+        llm.call_llm("hello", think=llm.THINKING_OFF)
+        self.assertEqual(client.requests[0]["thinking"], {"type": "disabled"})
+        self.assertEqual(client.requests[0]["output_config"], {"effort": "low"})
 
     def test_a_stream_past_the_deadline_is_abandoned_as_transient(self) -> None:
         self.use(message())
