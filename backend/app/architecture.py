@@ -34,6 +34,7 @@ from collections.abc import Callable
 from app.audience import AUDIENCE_FRAMING
 from app.errors import PipelineError
 from app.llm import call_llm, call_with_retry
+from app.priority import skip_reason
 
 MAX_GROUPS = 8
 MAX_NODES = 24
@@ -82,7 +83,8 @@ def _clean_text(raw: object, limit: int) -> str | None:
 
 
 def _describe_graph(nodes: list[dict]) -> str:
-    files = [n for n in nodes if n["type"] == "file"]
+    # Tests import half the repository; listed here they would crowd out the code.
+    files = [n for n in nodes if n["type"] == "file" and skip_reason(n["id"]) is None]
     folders = [n for n in nodes if n["type"] == "folder"]
     dependents: dict[str, int] = {}
     for n in files:

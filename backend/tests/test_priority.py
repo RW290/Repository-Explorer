@@ -63,6 +63,24 @@ class ScoreTests(unittest.TestCase):
             self.assertTrue(priority.is_low_priority(path), path)
         self.assertFalse(priority.is_low_priority("src/latest.py"))
 
+    def test_tests_fixtures_and_docs_are_the_files_that_are_never_summarized(self) -> None:
+        skipped = {
+            "tests/test_hub.py": "test",
+            "src/__tests__/hub.test.ts": "test",
+            "pkg/server/handler_test.go": "test",
+            "conftest.py": "test",
+            "web/e2e/login.spec.ts": "test",
+            "fixtures/sample.json": "fixture",
+            "src/__snapshots__/card.snap": "fixture",
+            "internal/testdata/input.txt": "fixture",
+            "docs/guide.md": "docs",
+            "docs/conf.py": "docs",
+        }
+        for path, reason in skipped.items():
+            self.assertEqual(priority.skip_reason(path), reason, path)
+        for path in ("README.md", "src/latest.py", "src/contest.py", "examples/demo.py", "vendor/lib/thing.py", "src/api_pb2.py"):
+            self.assertIsNone(priority.skip_reason(path), path)
+
     def test_ties_are_broken_by_path_so_the_order_is_stable(self) -> None:
         scores = priority.score_files([file("src/b.py"), file("src/a.py")])
         self.assertEqual(priority.rank(scores), ["src/a.py", "src/b.py"])
