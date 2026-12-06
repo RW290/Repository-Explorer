@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from app.parser import ParsedNode
-from app.summaries import SUMMARY_TIERS, SummaryQueue, read_entries
+from app.summaries import SKIPPED_SUMMARIES, SUMMARY_TIERS, SummaryQueue, entry_key, read_entries
 
 BODY = "value = compute_something_useful(1, 2, 3)\n" * 3
 
@@ -111,6 +111,67 @@ class ReadEntriesTests(unittest.TestCase):
         self.assertEqual(set(templated), {"LICENSE", "__init__.py", "gone.py"})
         self.assertEqual({path: tier for path, (tier, _) in entries.items()}, {"app.py": "source", "notes.md": "brief"})
         self.assertEqual(len(entries["app.py"][1][1]), SUMMARY_TIERS["source"][0])
+
+    def read(self, files: dict[str, str]):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            return read_entries(root, [ParsedNode(id=name, type="file", parent="(root)") for name in files])
+
+    def test_tests_fixtures_and_docs_get_a_fixed_line_and_never_reach_the_model(self) -> None:
+        long = BODY + "y" * 5000
+        templated, entries = self.read({
+            "tests/test_app.py": long,
+            "src/app.test.ts": long,
+            "fixtures/users.json": long,
+            "docs/guide.md": long,
+            "tests/__init__.py": "",
+            "src/app.py": long,
+        })
+        self.assertEqual(set(entries), {"src/app.py"})
+        self.assertEqual(templated["tests/test_app.py"], SKIPPED_SUMMARIES["test"])
+        self.assertEqual(templated["src/app.test.ts"], SKIPPED_SUMMARIES["test"])
+        self.assertEqual(templated["fixtures/users.json"], SKIPPED_SUMMARIES["fixture"])
+        self.assertEqual(templated["docs/guide.md"], SKIPPED_SUMMARIES["docs"])
+        self.assertIn("Empty package marker", templated["tests/__init__.py"])
+
+    def test_a_short_or_low_value_source_file_gets_the_brief_tier(self) -> None:
+        brief_limit = SUMMARY_TIERS["brief"][0]
+        _, entries = self.read({
+            "src/big.py": "x" * (brief_limit + 1),
+            "src/small.py": "x" * brief_limit,
+            "examples/demo.py": "x" * 5000,
+            "src/api_pb2.py": "x" * 5000,
+            "README.md": "x" * 5000,
+        })
+        self.assertEqual(
+            {path: tier for path, (tier, _) in entries.items()},
+            {"src/big.py": "source", "src/small.py": "brief", "examples/demo.py": "brief", "src/api_pb2.py": "brief", "README.md": "brief"},
+        )
+
+
+class EntryKeyTests(unittest.TestCase):
+    def test_the_key_follows_the_text_the_imports_the_path_and_the_tier(self) -> None:
+        base = ("src/app.py", BODY, ["src/db.py"])
+        key = entry_key("source", base)
+        self.assertEqual(key, entry_key("source", ("src/app.py", BODY, ["src/db.py"])))
+        self.assertNotEqual(key, entry_key("source", ("src/app.py", BODY + "more = 1\n", ["src/db.py"])))
+        self.assertNotEqual(key, entry_key("source", ("src/app.py", BODY, [])))
+        self.assertNotEqual(key, entry_key("source", ("src/other.py", BODY, ["src/db.py"])))
+        self.assertNotEqual(key, entry_key("brief", base))
+
+    def test_a_change_past_what_the_model_is_shown_keeps_the_key(self) -> None:
+        shown = SUMMARY_TIERS["source"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = [ParsedNode(id="app.py", type="file", parent="(root)")]
+            (root / "app.py").write_text("x" * shown + "old tail")
+            _, before = read_entries(root, node)
+            (root / "app.py").write_text("x" * shown + "a new and longer tail")
+            _, after = read_entries(root, node)
+        self.assertEqual(entry_key(*before["app.py"]), entry_key(*after["app.py"]))
 
 
 if __name__ == "__main__":
