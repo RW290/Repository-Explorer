@@ -19,8 +19,9 @@ from dataclasses import dataclass, field
 from app import limits
 from app.errors import PipelineError
 from app.llm import track_usage
-from app.pipeline import refresh_dependencies, run_pipeline
+from app.pipeline import parse_repo_url, refresh_dependencies, run_pipeline
 from app.progress import Reporter
+from app.summaries import SummaryQueue
 
 Status = str  # "pending" | "running" | "done" | "error"
 
@@ -54,6 +55,7 @@ def start_job(
     (a repository that doesn't exist, a clone that fails), since that run
     cost nothing."""
     job = Job(id=str(uuid.uuid4()), repo_url=repo_url)
+    job.reporter.queue = SummaryQueue()
     with _lock:
         _jobs[job.id] = job
 
@@ -88,3 +90,18 @@ def _friendly_error(e: Exception) -> str:
 
 def get_job(job_id: str) -> Job | None:
     return _jobs.get(job_id)
+
+
+def _same_repo(a: str, b: str) -> bool:
+    try:
+        return [part.lower() for part in parse_repo_url(a)] == [part.lower() for part in parse_repo_url(b)]
+    except ValueError:
+        return False
+
+
+def active_job(repo_url: str) -> Job | None:
+    """The job already working on this repository, if there is one. A second
+    open joins it instead of starting the same analysis again."""
+    with _lock:
+        jobs = list(_jobs.values())
+    return next((job for job in jobs if job.status in ("pending", "running") and _same_repo(job.repo_url, repo_url)), None)

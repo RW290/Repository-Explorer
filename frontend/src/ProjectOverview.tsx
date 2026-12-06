@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState } from "react";
 import { askAboutProject, fetchProjectRationales } from "./api";
 import type { ProjectRationale } from "./types";
 import { RichText } from "./markdown";
@@ -7,7 +7,6 @@ interface Props {
   owner: string;
   name: string;
   overview: string;
-  style?: CSSProperties;
 }
 
 function splitOverview(text: string): string[] {
@@ -38,7 +37,7 @@ function splitOverview(text: string): string[] {
   return groups;
 }
 
-export function ProjectOverview({ owner, name, overview, style }: Props) {
+export function ProjectOverview({ owner, name, overview }: Props) {
   const [rationales, setRationales] = useState<ProjectRationale[]>([]);
   const [expanded, setExpanded] = useState(false);
   const [question, setQuestion] = useState("");
@@ -72,7 +71,7 @@ export function ProjectOverview({ owner, name, overview, style }: Props) {
   const overviewParagraphs = splitOverview(overview);
 
   return (
-    <div className="overview-card" style={style} onClick={(e) => e.stopPropagation()}>
+    <div className="overview-card" onClick={(e) => e.stopPropagation()}>
       <div className="overview-card__kind">Project overview</div>
       <h2 className="overview-card__title">{name}</h2>
       <RichText className="overview-card__text" text={overviewParagraphs.join("\n\n")} />

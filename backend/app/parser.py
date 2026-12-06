@@ -3,22 +3,19 @@
 Clones the target repo, discovers every file worth showing, and builds a
 file-level dependency graph from import statements — best-effort static
 resolution per language, not a type-checker (see imports.py, which owns
-that and lists what's covered). Every file becomes a node and gets an LLM
-summary; files in a language the resolver doesn't cover simply have no
-edges. LLM calls are used only for the batched file summaries and the
-project overview, never for the dependency edges themselves.
+that and lists what's covered). Every file becomes a node; files in a
+language the resolver doesn't cover simply have no edges. The one LLM call
+here is the project overview. File summaries live in summaries.py.
 """
 
-import re
 import subprocess
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.audience import AUDIENCE_FRAMING
 from app.errors import ConfigurationError, PipelineError, RepoCloneError
-from app.imports import build_dependency_graph, resolver_for
-from app.llm import LLM_CONCURRENCY, call_llm, call_with_retry, carry_context, split_to_fit
+from app.imports import build_dependency_graph
+from app.llm import call_llm, call_with_retry
 from app.progress import Reporter
 
 EXCLUDE_DIR_NAMES = {
@@ -47,7 +44,6 @@ EXCLUDE_FILE_SUFFIXES = (
     ".ai", ".psd", ".sketch", ".fig", ".xd", ".eps", ".indd",
 )
 ROOT_FOLDER_ID = "(root)"
-MAX_FILE_CHARS_FOR_SUMMARY = 3000
 OVERVIEW_README_NAMES = ("README.md", "README.rst", "README.txt", "README")
 MAX_README_CHARS_FOR_OVERVIEW = 6000
 
@@ -145,231 +141,6 @@ def build_nodes(repo_root: Path, files: list[Path], dependencies: dict[str, list
         )
     folder_nodes = [ParsedNode(id=fid, type="folder", parent=None) for fid in sorted(folder_ids)]
     return folder_nodes + nodes
-
-
-# --- Summaries ---------------------------------------------------------------
-#
-# The slow part of an analysis, and what makes it slow is *output*: a reasoning
-# model generates tokens serially, so cost tracks how much it is asked to
-# write, not how much it reads. Every choice below is about writing less, in
-# fewer calls, in the order that matters most:
-#
-# - Tiers. A source file earns a paragraph about its design. A README, a YAML
-#   workflow or a test fixture earns a sentence or two. A LICENSE or an empty
-#   `__init__.py` earns no LLM call at all — a template says all there is to
-#   say. Most repos are majority non-source, so this is most of the saving.
-# - Size-budgeted batches rather than a fixed six files: many small files
-#   share a call, so per-call overhead (the framing, the model's warm-up
-#   reasoning) is paid fewer times.
-# - Most-connected files first, because results stream to the viewer as they
-#   land (see progress.py) and the hubs are what a reader opens first.
-
-SUMMARY_TIERS = {
-    # tier: (max input chars per file, max files per batch, input budget per batch)
-    "source": (MAX_FILE_CHARS_FOR_SUMMARY, 8, 16_000),
-    "brief": (1_200, 16, 12_000),
-}
-_BOILERPLATE_NAMES = {
-    "license": "The project's license text.",
-    "license.md": "The project's license text.",
-    "license.txt": "The project's license text.",
-    "copying": "The project's license text.",
-    "notice": "Attribution and copyright notices required by the license.",
-    ".gitignore": "Paths git should not track (build output, caches, local environment files).",
-    ".gitattributes": "Per-path git attributes such as line-ending and diff handling.",
-    ".editorconfig": "Editor-agnostic formatting defaults (indentation, line endings) for contributors.",
-    ".nojekyll": "Empty marker telling GitHub Pages not to run Jekyll on this directory.",
-    "py.typed": "Empty PEP 561 marker declaring that this package ships type information.",
-    ".dockerignore": "Paths excluded from the Docker build context.",
-    ".npmrc": "npm client configuration for this project.",
-    ".prettierignore": "Paths the Prettier formatter should skip.",
-    ".eslintignore": "Paths the ESLint linter should skip.",
-}
-_MIN_MEANINGFUL_CHARS = 40
-SUMMARY_UNAVAILABLE = "Summary unavailable (the model's response for this file could not be parsed)."
-
-
-def _templated_summary(path: str, text: str) -> str | None:
-    name = Path(path).name.lower()
-    if name in _BOILERPLATE_NAMES:
-        return _BOILERPLATE_NAMES[name]
-    if len("".join(text.split())) < _MIN_MEANINGFUL_CHARS:
-        if name == "__init__.py":
-            return "Empty package marker: makes this directory importable as a Python package and nothing more."
-        return "Effectively empty file (a placeholder or marker); there is no content to summarize."
-    return None
-
-
-def _summary_prompt(batch: list[tuple[str, str, list[str]]], tier: str = "source") -> str:
-    limit = SUMMARY_TIERS[tier][0]
-    files_text = "\n\n".join(
-        f"### {path}\n"
-        + (f"Depends on (imports): {', '.join(deps)}\n" if deps else "")
-        + f"```\n{content[:limit]}\n```"
-        for path, content, deps in batch
-    )
-    if tier == "brief":
-        ask = (
-            "For each file below, write a summary of its role in the project in ONE or TWO "
-            "sentences. These are supporting files (docs, configuration, data, tests, templates): "
-            "say what the file is for and anything about it a newcomer would not guess, and stop."
-        )
-        guidance = ""
-    else:
-        ask = "For each file below, write a one-paragraph summary of its role in the codebase."
-        guidance = """
-Where a file's dependencies are listed, use them to ground *why* this file
-is scoped the way it is — what responsibility it holds itself versus what
-it delegates to the files it depends on. That's more valuable than a plain
-restatement of the code.
-"""
-    return f"""{ask}
-
-{AUDIENCE_FRAMING}
-{guidance}
-Return ONLY a JSON array of objects with "path" and "summary" fields, one per
-file, no other text.
-
-Files:
-{files_text}
-"""
-
-
-def _parse_summaries(raw: str) -> dict[str, str] | None:
-    import json
-
-    cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    for candidate in (cleaned, cleaned[cleaned.find("[") : cleaned.rfind("]") + 1] if "[" in cleaned else ""):
-        if not candidate:
-            continue
-        try:
-            data = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(data, list):
-            return {
-                str(item["path"]): str(item["summary"])
-                for item in data
-                if isinstance(item, dict) and item.get("path") and item.get("summary")
-            }
-    # Not valid JSON as a whole — typically cut off by the token cap. The
-    # entries before the cut are still good: take every complete object, and
-    # let the caller re-ask only for the files that are missing.
-    salvaged: dict[str, str] = {}
-    for match in re.finditer(r'\{\s*"path"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"summary"\s*:\s*("(?:[^"\\]|\\.)*")\s*\}', cleaned):
-        try:
-            salvaged[json.loads(match.group(1))] = json.loads(match.group(2))
-        except json.JSONDecodeError:
-            continue
-    return salvaged or None
-
-
-def _plan_batches(entries: list[tuple[str, str, list[str]]], tier: str) -> list[list[tuple[str, str, list[str]]]]:
-    limit, max_files, budget = SUMMARY_TIERS[tier]
-    batches: list[list[tuple[str, str, list[str]]]] = []
-    current: list[tuple[str, str, list[str]]] = []
-    used = 0
-    for entry in entries:
-        size = min(len(entry[1]), limit) + 120
-        if current and (len(current) >= max_files or used + size > budget):
-            batches.append(current)
-            current, used = [], 0
-        current.append(entry)
-        used += size
-    if current:
-        batches.append(current)
-    return batches
-
-
-def summarize_files(
-    repo_root: Path,
-    nodes: list[ParsedNode],
-    reporter: Reporter | None = None,
-    on_batch: Callable[[dict[str, str]], None] | None = None,
-) -> dict[str, str]:
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    summaries: dict[str, str] = {}
-    dependents: dict[str, int] = {}
-    for n in nodes:
-        for dep in n.dependencies:
-            dependents[dep] = dependents.get(dep, 0) + 1
-
-    tiers: dict[str, list[tuple[str, str, list[str]]]] = {"source": [], "brief": []}
-    templated: dict[str, str] = {}
-    for n in nodes:
-        try:
-            text = (repo_root / n.id).read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            text = ""
-        template = _templated_summary(n.id, text)
-        if template is not None:
-            templated[n.id] = template
-            continue
-        tier = "source" if resolver_for(n.id) is not None else "brief"
-        tiers[tier].append((n.id, text, n.dependencies))
-
-    # Hubs first: what the most files depend on, then what depends on the most.
-    for entries in tiers.values():
-        entries.sort(key=lambda e: -(dependents.get(e[0], 0) * 2 + len(e[2])))
-
-    total = len(nodes)
-    done = len(templated)
-    if reporter:
-        reporter.start("summaries", total=total)
-    if templated:
-        summaries.update(templated)
-        if reporter:
-            reporter.advance("summaries", done)
-            reporter.event(f"{len(templated)} boilerplate/empty files summarized without the model")
-        if on_batch:
-            on_batch(templated)
-
-    # split_to_fit is the backstop under the size budgets above: whatever a
-    # batch holds, its prompt stays under the model's long-prompt threshold.
-    plan = [
-        (tier, part)
-        for tier in ("source", "brief")
-        for batch in _plan_batches(tiers[tier], tier)
-        for part in split_to_fit(batch, lambda b, tier=tier: _summary_prompt(b, tier))
-    ]
-
-    def run(tier: str, batch: list[tuple[str, str, list[str]]]) -> dict[str, str]:
-        prompt = _summary_prompt(batch, tier)
-        # ~350 tokens covers a paragraph, ~110 a sentence or two; doubled for
-        # slack. A fuse against runaway generation, not a length target.
-        budget = 600 + len(batch) * (700 if tier == "source" else 220)
-        result: dict[str, str] = {}
-        # A malformed reply must not blank the whole batch: keep whatever
-        # parsed, and ask once more for only the files still missing.
-        remaining = batch
-        for _ in range(2):
-            ask = prompt if remaining is batch else _summary_prompt(remaining, tier)
-            parsed = _parse_summaries(call_with_retry(lambda: call_llm(ask, think="low", max_tokens=budget)))
-            if parsed:
-                result.update(parsed)
-            remaining = [entry for entry in batch if entry[0] not in result]
-            if not remaining:
-                break
-        return {path: result.get(path, SUMMARY_UNAVAILABLE) for path, _, _ in batch}
-
-    if plan:
-        with ThreadPoolExecutor(max_workers=LLM_CONCURRENCY) as pool:
-            futures = {pool.submit(carry_context(run), tier, batch): batch for tier, batch in plan}
-            for future in as_completed(futures):
-                batch_result = future.result()
-                summaries.update(batch_result)
-                done += len(batch_result)
-                if reporter:
-                    reporter.advance("summaries", done)
-                    names = [Path(path).name for path in batch_result][:4]
-                    more = len(batch_result) - len(names)
-                    reporter.event("summarized " + ", ".join(names) + (f" +{more} more" if more > 0 else ""), kind="summary")
-                if on_batch:
-                    on_batch(batch_result)
-    if reporter:
-        reporter.finish("summaries", f"{total} files in {len(plan)} model calls")
-    return summaries
 
 
 def build_folder_summary(folder_id: str, child_ids: list[str]) -> str:

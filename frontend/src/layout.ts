@@ -5,24 +5,38 @@ export interface Point {
   y: number;
 }
 
-const FOLDER_SPACING_X = 300;
-const FOLDER_SPACING_Y = 220;
-const CHILD_SPACING = 220;
-// Top folders lay out in rows of at most this many, beneath the project
-// overview that occupies the top of the screen. A square-ish grid
-// (ceil(sqrt(n))) would spread them wider than the band left over for them.
-const MAX_FOLDER_COLS = 3;
+// The part of the screen a grid has to itself.
+export interface Area {
+  w: number;
+  h: number;
+}
 
-export function computeLayout(nodes: GraphNode[]): Record<string, Point> {
+// Folder cards are 196px wide and about 135px tall. The spacing leaves a
+// gap of roughly 40px between them: wider gaps only shrink the cards, since
+// the whole grid is scaled to fit the screen.
+const FOLDER_SPACING_X = 236;
+const FOLDER_SPACING_Y = 172;
+const CHILD_SPACING = 220;
+
+// How many columns make a grid of `count` cards the same shape as the area
+// it is shown in: wide screens get more columns and fewer rows, so the grid
+// fills the width instead of running tall and narrow down the middle.
+export function gridColumns(count: number, area: Area, spacingX: number, spacingY: number): number {
+  if (count <= 1) return 1;
+  const shape = (area.w / Math.max(area.h, 1)) * (spacingY / spacingX);
+  return Math.min(count, Math.max(1, Math.round(Math.sqrt(count * shape))));
+}
+
+export function computeLayout(nodes: GraphNode[], repoArea: Area, folderArea: Area): Record<string, Point> {
   const positions: Record<string, Point> = {};
 
   const topFolders = nodes.filter((n) => n.parent === null);
-  const cols = Math.min(MAX_FOLDER_COLS, Math.max(1, topFolders.length));
+  const cols = gridColumns(topFolders.length, repoArea, FOLDER_SPACING_X, FOLDER_SPACING_Y);
   topFolders.forEach((folder, i) => {
     const col = i % cols;
     const row = Math.floor(i / cols);
     // Center each row horizontally so a partly-filled last row doesn't hang
-    // off to one side under the hub card.
+    // off to one side.
     const rowCount = Math.min(cols, topFolders.length - row * cols);
     const offset = (cols - rowCount) / 2;
     positions[folder.id] = { x: (col + offset) * FOLDER_SPACING_X, y: row * FOLDER_SPACING_Y };
@@ -38,7 +52,7 @@ export function computeLayout(nodes: GraphNode[]): Record<string, Point> {
   Object.entries(byParent).forEach(([parentId, children]) => {
     const base = positions[parentId];
     if (!base) return;
-    const childCols = Math.max(1, Math.ceil(Math.sqrt(children.length)));
+    const childCols = gridColumns(children.length, folderArea, CHILD_SPACING, CHILD_SPACING);
     const rows = Math.ceil(children.length / childCols);
     children.forEach((child, i) => {
       const col = i % childCols;
@@ -72,17 +86,15 @@ export function fitScale(
   canvasH: number,
   min: number,
   max: number,
-  extraHeight = 0,
+  // Proportional by default, not a flat 100: on a short or narrow canvas a
+  // fixed 100px gutter on each side would eat most of the room.
+  margin = Math.min(100, canvasH * 0.1, canvasW * 0.1),
 ): number {
   if (points.length === 0) return min;
   const xs = points.map((p) => p.x);
   const ys = points.map((p) => p.y);
   const width = Math.max(...xs) - Math.min(...xs) + NODE_W;
-  const height = Math.max(...ys) - Math.min(...ys) + NODE_H + extraHeight;
-  // Proportional, not a flat 100: the repo level fits folders into a band
-  // that's only ~half the viewport, and a fixed 100px gutter on each side
-  // would eat most of a short screen's band and drive the fit to nonsense.
-  const margin = Math.min(100, canvasH * 0.1, canvasW * 0.1);
+  const height = Math.max(...ys) - Math.min(...ys) + NODE_H;
   const scaleX = (canvasW - margin * 2) / Math.max(width, 1);
   const scaleY = (canvasH - margin * 2) / Math.max(height, 1);
   return Math.min(max, Math.max(min, Math.min(scaleX, scaleY)));

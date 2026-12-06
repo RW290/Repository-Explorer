@@ -22,6 +22,7 @@ export function App() {
   // the first partial graph, and the HUD over the viewer after it.
   const [progress, setProgress] = useState<Progress | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(null);
   const haveVersion = useRef(0);
   const [error, setError] = useState<string | null>(null);
   // True when `error` is the daily-limit message rather than a failure.
@@ -49,6 +50,7 @@ export function App() {
 
   function endAnalysis() {
     setAnalyzing(false);
+    setJobId(null);
     setProgress(null);
     haveVersion.current = 0;
   }
@@ -121,6 +123,7 @@ export function App() {
           setStatus("idle");
         } else if (result.job_id) {
           setAnalyzing(true);
+          setJobId(result.job_id);
           poll(result.job_id);
         }
       })
@@ -141,6 +144,7 @@ export function App() {
           setGraph(null);
         }}
         live={analyzing ? progress : null}
+        jobId={analyzing ? jobId : null}
         theme={theme}
         onToggleTheme={() => setTheme((current) => current === "light" ? "dark" : "light")}
       />
@@ -159,7 +163,8 @@ export function App() {
             <>
               <AnalysisProgress progress={progress} variant="card" fallbackLabel={stage || "Starting the analysis…"} />
               <p className="loading-card__subtext">
-                The graph opens as soon as the structure is known — a few seconds — and fills in while the rest runs.
+                The graph opens as soon as the structure is known, a few seconds in. The most important files and the
+                architecture map come next, and the rest fills in behind.
               </p>
             </>
           ) : (
@@ -223,7 +228,8 @@ export function App() {
             </button>
           </div>
           <p className="landing__hint">
-            A new repo is explorable within seconds and finishes filling in over a few minutes. Cached ones open instantly.
+            A new repo is explorable within seconds. Its core files and map are ready in a minute or two, and the rest
+            fills in behind. Cached ones open instantly.
           </p>
         </div>
 

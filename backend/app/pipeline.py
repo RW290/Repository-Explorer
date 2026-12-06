@@ -1,4 +1,9 @@
-"""Orchestrates parser -> miner -> merge for a given repo URL, on demand.
+"""Orchestrates parser -> summaries -> miner -> merge for a repo URL, on demand.
+
+An analysis runs in two phases. The core phase summarizes the most important
+files (see priority.py) and builds the architecture map from them, so a big
+repository is usable in a minute or two. The background phase then
+summarizes every other file, most important first.
 
 Caches the merged graph to disk per repo. Re-running the full pipeline
 costs real LLM and GitHub API calls, billed per token, so repeat requests
@@ -6,6 +11,11 @@ for the same repo should hit the cache, not re-mine. A run is long
 end-to-end (clone + many batched LLM calls) — callers that expose this over
 HTTP should run it as a background job (see jobs.py) rather than blocking
 a request on it, since most hosting platforms time out long-lived requests.
+
+The cache is written when the core phase ends, marked `complete: false`,
+again about once a minute while the background phase runs, and a last time
+when everything is done. A run that stops part way (a restart, a model
+error) leaves that partial cache behind, and the next open resumes it.
 
 Every run that reaches the model logs one line when it ends, successful or
 not: the repo, the tokens it sent and received, and what that cost.
@@ -23,13 +33,17 @@ from pathlib import Path
 
 from app.architecture import generate_architecture, recompute_backing
 from app.imports import RESOLVER_VERSION, build_dependency_graph
-from app.llm import DEFAULT_MODEL, UsageMeter, carry_context, track_usage
+from app.errors import PipelineError
+from app.llm import DEFAULT_MODEL, LLM_CONCURRENCY, UsageMeter, carry_context, track_usage
 from app.merge import merge
 from app.miner import run_miner
-from app.parser import clone_repo, discover_files, folder_summary_lines, generate_overview, parse_structure, summarize_files
+from app.parser import ParsedNode, clone_repo, discover_files, folder_summary_lines, generate_overview, parse_structure
+from app.priority import entry_points, pick_core, rank, score_files
 from app.progress import Reporter
+from app.summaries import SummaryQueue, read_entries, summarize_batch
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache"
+CHECKPOINT_SECONDS = 60
 
 logger = logging.getLogger("repo_explorer.analysis")
 
@@ -60,6 +74,17 @@ def load_cached(repo_url: str) -> dict | None:
     owner, name = parse_repo_url(repo_url)
     path = cache_path_for(owner, name)
     return json.loads(path.read_text()) if path.exists() else None
+
+
+def is_complete(graph: dict) -> bool:
+    return bool(graph.get("complete", True))
+
+
+def _write_cache(cache_path: Path, graph: dict) -> None:
+    CACHE_DIR.mkdir(exist_ok=True)
+    unfinished = cache_path.with_name(cache_path.name + ".tmp")
+    unfinished.write_text(json.dumps(graph, indent=2))
+    unfinished.replace(cache_path)
 
 
 def ensure_architecture(owner: str, name: str, force: bool = False) -> dict | None:
@@ -115,46 +140,100 @@ def run_pipeline(
     owner, name = parse_repo_url(repo_url)
     cache_path = cache_path_for(owner, name)
 
-    if not force_refresh and cache_path.exists():
-        return json.loads(cache_path.read_text())
+    cached = json.loads(cache_path.read_text()) if cache_path.exists() and not force_refresh else None
+    if cached is not None and is_complete(cached):
+        return cached
 
     started = time.monotonic()
     outcome = "failed"
     with track_usage() as meter:
         try:
-            graph = _analyze(owner, name, cache_path, reporter or Reporter())
-            outcome = "done"
+            if cached is None:
+                graph = _analyze(owner, name, cache_path, reporter or Reporter())
+            else:
+                graph = _resume(owner, name, cache_path, reporter or Reporter())
+            outcome = "done" if is_complete(graph) else "incomplete"
             return graph
         finally:
             _log_usage(f"{owner}/{name}", meter, time.monotonic() - started, outcome)
 
 
 def _analyze(owner: str, name: str, cache_path: Path, reporter: Reporter) -> dict:
+    return _run(owner, name, cache_path, reporter, previous=None)
+
+
+def _resume(owner: str, name: str, cache_path: Path, reporter: Reporter) -> dict:
+    return _run(owner, name, cache_path, reporter, previous=json.loads(cache_path.read_text()))
+
+
+def _nodes_from(graph: dict) -> list[ParsedNode]:
+    return [
+        ParsedNode(id=n["id"], type=n["type"], parent=n["parent"], dependencies=n["dependencies"], summary=n["summary"])
+        for n in graph["nodes"]
+    ]
+
+
+def _run(owner: str, name: str, cache_path: Path, reporter: Reporter, previous: dict | None) -> dict:
+    """One analysis, fresh (`previous` is None) or picking up a partial cache.
+
+    Until the core is ready a failure fails the run, as it always has. After
+    that the reader already has a usable graph, so a failure only stops the
+    background work: the run ends with what it has, marked incomplete.
+    """
     canonical_url = f"https://github.com/{owner}/{name}"
+    if reporter.queue is None:
+        reporter.queue = SummaryQueue()
+    queue = reporter.queue
+    lock = threading.Lock()
+    # Whatever has landed so far. Summary batches, the overview, the map and
+    # PR history each write here and re-publish the partial graph, so the
+    # viewer shows every piece without waiting for the others.
+    state: dict = {
+        "extractions": [],
+        "overview": (previous or {}).get("overview", ""),
+        "architecture": (previous or {}).get("architecture"),
+        "history_complete": bool((previous or {}).get("history_complete")),
+        "complete": False,
+        "core_ready": False,
+        "written_at": 0.0,
+    }
+    # A resumed run that had finished PR mining keeps those annotations as
+    # they were cached, instead of paying to mine the same PRs again.
+    kept = previous if state["history_complete"] else None
 
     with tempfile.TemporaryDirectory() as tmp:
-        repo_root, nodes = parse_structure(f"{canonical_url}.git", Path(tmp), reporter)
+        if previous is None:
+            repo_root, nodes = parse_structure(f"{canonical_url}.git", Path(tmp), reporter)
+        else:
+            nodes = _nodes_from(previous)
         file_nodes = [n for n in nodes if n.type == "file"]
-        known_files = {n.id for n in file_nodes}
+        by_id = {n.id: n for n in file_nodes}
+        core: set[str] = set()
+        counts = {"core": 0, "background": 0}
 
-        def snapshot(extractions: list[dict], overview: str) -> dict:
-            graph = merge(nodes, extractions, overview)
+        def snapshot() -> dict:
+            graph = merge(nodes, state["extractions"], state["overview"])
+            if kept is not None:
+                listed = {n["id"]: n["annotations"] for n in kept["nodes"]}
+                graph["annotations"] = kept["annotations"]
+                for node in graph["nodes"]:
+                    node["annotations"] = listed.get(node["id"], [])
             graph["repo_url"] = canonical_url
             graph["resolver_version"] = RESOLVER_VERSION
-            graph["architecture"] = None
+            graph["architecture"] = state["architecture"]
+            graph["complete"] = state["complete"]
+            graph["history_complete"] = state["history_complete"]
             return graph
 
-        reporter.publish(snapshot([], ""))
-
-        # Whatever has landed so far. Three kinds of worker write here (summary
-        # batches, the overview, PR history), each re-publishing the partial
-        # graph so the viewer shows it without waiting for the others.
-        lock = threading.Lock()
-        landed: dict = {"extractions": [], "overview": ""}
-        by_id = {n.id: n for n in file_nodes}
-
         def republish() -> None:
-            reporter.publish(snapshot(landed["extractions"], landed["overview"]))
+            reporter.publish(snapshot())
+
+        def checkpoint(force: bool = False) -> None:
+            if not state["core_ready"]:
+                return
+            if force or time.monotonic() - state["written_at"] >= CHECKPOINT_SECONDS:
+                _write_cache(cache_path, snapshot())
+                state["written_at"] = time.monotonic()
 
         def apply_summaries(batch: dict[str, str]) -> None:
             with lock:
@@ -162,36 +241,138 @@ def _analyze(owner: str, name: str, cache_path: Path, reporter: Reporter) -> dic
                     if path in by_id:
                         by_id[path].summary = summary
                 republish()
+                checkpoint()
 
-        def overview_stage() -> str:
+        def work() -> None:
+            try:
+                while (job := queue.next_batch()) is not None:
+                    tier, batch = job
+                    result = summarize_batch(tier, batch)
+                    apply_summaries(result)
+                    with lock:
+                        counts["core"] += len(core & result.keys())
+                        counts["background"] += len(result.keys() - core)
+                        reporter.advance("core", counts["core"])
+                        reporter.advance("background", counts["background"])
+                    names = [Path(path).name for path in result][:4]
+                    more = len(result) - len(names)
+                    reporter.event("summarized " + ", ".join(names) + (f" +{more} more" if more > 0 else ""), kind="summary")
+                    queue.finished(result)
+            except Exception as e:  # noqa: BLE001 — handed to the main thread through the queue
+                queue.stop(e)
+
+        def overview_stage() -> None:
             text = generate_overview(repo_root, owner, name, folder_summary_lines(nodes), reporter)
             with lock:
-                landed["overview"] = text
+                state["overview"] = text
                 republish()
-            return text
 
-        def history_stage() -> list[dict]:
-            found = run_miner(owner, name, known_files, reporter)
+        def history_stage() -> None:
+            found = run_miner(owner, name, set(by_id), reporter)
             with lock:
-                landed["extractions"] = found
+                state["extractions"] = found
+                state["history_complete"] = True
                 republish()
-            return found
+                checkpoint(force=True)
 
-        with ThreadPoolExecutor(max_workers=2) as side:
-            history = side.submit(carry_context(history_stage))
-            overview_future = side.submit(carry_context(overview_stage))
-            summarize_files(repo_root, file_nodes, reporter, on_batch=apply_summaries)
-            overview = overview_future.result()
-            extractions = history.result()
+        republish()
+        pool = ThreadPoolExecutor(max_workers=LLM_CONCURRENCY + 2)
+        history = None
+        files_done = False
+        try:
+            if previous is not None:
+                # A partial cache is only ever written once the core is ready.
+                state["core_ready"] = True
+                reporter.set_phase("core_ready")
+                reporter.start("clone")
+                repo_root = clone_repo(f"{canonical_url}.git", Path(tmp))
+                reporter.finish("clone")
+                reporter.finish("imports", "kept from the earlier run")
 
-    graph = snapshot(extractions, overview)
+            templated, entries = read_entries(repo_root, [n for n in file_nodes if not n.summary])
+            scores = score_files(file_nodes, entry_points(repo_root, set(by_id)))
+            ranked = [path for path in rank(scores) if path in entries]
+            if previous is None:
+                core.update(pick_core(ranked, scores, {n.id: n.parent for n in file_nodes}))
+            ordered = [path for path in ranked if path in core] + [path for path in ranked if path not in core]
+            if templated:
+                apply_summaries(templated)
+                reporter.event(f"{len(templated)} boilerplate/empty files summarized without the model")
+
+            if previous is None:
+                reporter.start("core", total=len(core))
+            else:
+                reporter.finish("core", "kept from the earlier run")
+            queue.load([entries[path] for path in ordered], core)
+            if state["overview"]:
+                reporter.finish("overview", "kept from the earlier run")
+                overview_ready = None
+            else:
+                overview_ready = pool.submit(carry_context(overview_stage))
+            workers = [pool.submit(carry_context(work)) for _ in range(LLM_CONCURRENCY)]
+
+            queue.core_done.wait()
+            if queue.error is not None:
+                raise queue.error
+            if overview_ready is not None:
+                overview_ready.result()
+            if previous is None:
+                reporter.finish("core", f"{len(core)} files")
+            if state["architecture"] is None:
+                # Built from the core summaries, without waiting for PR mining
+                # or the background files. Best-effort (None on failure).
+                with lock:
+                    so_far = snapshot()
+                reporter.start("map")
+                architecture = generate_architecture(owner, name, so_far, on_stage=reporter.note)
+                reporter.finish("map", None if architecture else "skipped (no usable map)")
+            else:
+                architecture = state["architecture"]
+                reporter.finish("map", "kept from the earlier run")
+            with lock:
+                state["architecture"] = architecture
+                state["core_ready"] = True
+                reporter.set_phase("core_ready")
+                reporter.start("background", total=len(entries) - len(core))
+                reporter.advance("background", counts["background"])
+                republish()
+                checkpoint(force=True)
+            reporter.event("core files and the map are ready; the rest fills in behind")
+
+            # PR mining starts only now, so the core phase has every model
+            # slot to itself. Its annotations are merged in when they land.
+            if state["history_complete"]:
+                reporter.finish("history", "kept from the earlier run")
+                history = None
+            else:
+                history = pool.submit(carry_context(history_stage))
+            for worker in workers:
+                worker.result()
+            if queue.error is not None:
+                raise queue.error
+            reporter.finish("background", f"{len(entries) - len(core)} files")
+            files_done = True
+            if history is not None:
+                history.result()
+            state["complete"] = True
+        except Exception as e:
+            queue.stop(e)
+            if not state["core_ready"]:
+                raise
+            logger.warning("background work for %s/%s stopped early: %s", owner, name, e.__class__.__name__)
+            reason = str(e) if isinstance(e, PipelineError) else "an unexpected error"
+            if files_done:
+                # Every file is summarized; only the pull request history is missing.
+                reporter.finish("history", "could not be read", status="skipped")
+                reporter.event(f"pull request history could not be read ({reason}); open the repository again to retry", kind="error")
+            else:
+                reporter.finish("background", "stopped early", status="skipped")
+                reporter.event(f"background work stopped early ({reason}); open the repository again to resume", kind="error")
+        finally:
+            pool.shutdown(wait=True)
+
+    graph = snapshot()
     reporter.publish(graph)
-    # Last, because it reads the summaries and overview the earlier stages
-    # produced. Best-effort (None on failure), like the overview.
-    reporter.start("map")
-    graph["architecture"] = generate_architecture(owner, name, graph, on_stage=reporter.note)
-    reporter.finish("map", None if graph["architecture"] else "skipped (no usable map)")
-
-    CACHE_DIR.mkdir(exist_ok=True)
-    cache_path.write_text(json.dumps(graph, indent=2))
+    _write_cache(cache_path, graph)
+    reporter.set_phase("done")
     return graph
